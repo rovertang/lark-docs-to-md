@@ -295,9 +295,21 @@ def build_report(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     cli_ok = cli_check["status"] != FAIL
     cli_path = resolve_lark_cli(args.lark_cli) if cli_ok else None
 
-    auth_check: dict[str, Any] = {"name": "auth", "status": FAIL, "available": False}
     if cli_path:
         auth_check = check_auth(cli_path, args.identity, runner)
+    else:
+        auth_check = {
+            "name": "auth",
+            "status": FAIL,
+            "detail": "not checked: lark-cli is not available",
+            "available": False,
+            "identity": args.identity,
+            "account": None,
+            "token_status": None,
+            "expires_at": None,
+            "note": None,
+            "fix": cli_check["fix"],
+        }
     checks.append(auth_check)
 
     checks.append(check_output_dir(args.output_dir))
