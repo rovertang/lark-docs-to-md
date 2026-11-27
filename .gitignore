@@ -18,3 +18,25 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# Local spreadsheet export fixtures and scratch files
+temp/
+
+# Private export input and output
+document_urls.txt
+out/
+outputs/
+*.xlsx
+*.xls
+_download-manifest.json
+_manifest.json
+_manifest.csv
+verify-report.json
+state.json
+assets/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log

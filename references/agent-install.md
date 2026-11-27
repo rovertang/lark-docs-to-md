@@ -62,7 +62,7 @@ Keep these rules when editing anything here:
 2. Frontmatter starts at line 1 with `---`, uses spaces (never tabs), and avoids
    duplicate keys.
 3. Optional decoration belongs inside the spec's `metadata` map, never as a new
-   top-level key. `metadata.version: "1.2.0"` is safe there - the spec reserves
+   top-level key. `metadata.version: "1.3.0"` is safe there - the spec reserves
    the map for exactly this kind of annotation, all five agents ignore unknown
    keys inside it, and it is where the project version is recorded (matching the
    repository's `VERSION` file and `CHANGELOG.md`). What is *not* safe is a
@@ -84,11 +84,26 @@ Keep these rules when editing anything here:
 
 ## Known trade-off
 
-Tool authors recommend that a skill directory contain no extra documentation.
-This repository deliberately keeps `README.md` at the root because it is also a
-normal open-source project that people browse on GitHub. `CHANGELOG.md` and
-`VERSION` are the same kind of inert extra: no agent reads them to discover or
-run the skill, and `VERSION` is only consumed by `scripts/check_env.py --version`.
-`scripts/install_skill.py --copy` can produce a lean copy
-(`SKILL.md`, `agents/`, `scripts/`, `references/`, `web/`) if a tool ever
-complains about them.
+The repository includes README, CHANGELOG and VERSION for public distribution.
+The installer copies an explicit list of required source files, documentation and
+metadata. Local URL lists, authentication configuration, exports and scratch
+files are excluded. The copy includes VERSION so environment reports and space
+manifests identify the installed release correctly.
+
+After cloning, validate the package with:
+
+```bash
+python3 scripts/install_skill.py --dry-run
+python3 scripts/check_env.py --version
+python3 -m unittest discover -s scripts -p "test_*.py"
+```
+
+On a new machine, install the CLI, run `lark-cli config init --new` if configuration
+is missing, then use `python3 scripts/check_env.py --login --domain docs,wiki,drive,sheets`.
+The Web UI defaults to loopback. Remote access requires an authenticated access
+layer.
+
+For copy-mode upgrades, re-run the installer with the same targets and
+`--copy --force`. Keep local URL lists and downloaded documents outside the
+installed skill directory when replacing a copy. Linked installations follow
+the repository checkout directly.

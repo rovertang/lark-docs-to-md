@@ -1,8 +1,8 @@
 # lark-docs-to-md
 
-**版本 1.2.1**（见 [`VERSION`](VERSION) 与 [`CHANGELOG.md`](CHANGELOG.md)）。
+**版本 1.3.0**（见 [`VERSION`](VERSION) 与 [`CHANGELOG.md`](CHANGELOG.md)）。
 
-把飞书 / Lark 的 **Docx**、**Wiki** 文档批量导出成本地 **Markdown**（含图片），并用同一个内核提供三种用法：
+把飞书 / Lark 的 **Docx**、**Wiki** 文档导出成本地 **Markdown**（含图片），并将电子表格导出为 **Excel** 工作簿或 CSV，并用同一个内核提供三种用法：
 
 | 用法 | 入口 | 适合谁 |
 | --- | --- | --- |
@@ -10,7 +10,7 @@
 | 本地 Web 服务 | `web/lark_download_web.py`（单文件、零依赖） | 想打开浏览器、粘贴链接、点按钮下载的人 |
 | Agent Skill | `SKILL.md`（本仓库根目录就是 skill 目录） | Codex / Claude Code / DeepSeek Harness / OpenClaw / Hermes 等 Agent |
 
-三种用法共用同一套脚本：Web 服务不会另写一份下载逻辑，它用 `subprocess` 调用 `scripts/download_docx_tree.py`，并直接复用其中的 URL 解析、文件名清洗和 manifest 读取函数；整库导出脚本 `scripts/download_wiki_space.py` 同样复用 `download_tree()` 与 `run_lark_cli()`。**仓库里只有一份下载实现，不存在版本分叉。**
+三种用法共用同一套脚本：Web 服务通过 `subprocess` 调用单文档或整库导出脚本，并直接复用其中的 URL 解析、文件名清洗和 manifest 读取函数；整库导出脚本 `scripts/download_wiki_space.py` 同样复用 `download_tree()` 与 `run_lark_cli()`。**仓库里只有一份下载实现，不存在版本分叉。**
 
 ---
 
@@ -33,14 +33,16 @@ lark-docs-to-md/                 # 仓库根目录 == skill 目录（folder 名�
 │   ├── batch_download.py        # URL 列表批量下载
 │   ├── check_env.py             # 环境自检 + 登录引导（新增）
 │   ├── install_skill.py         # 一键安装到各 Agent 的 skill 目录（新增）
-│   ├── document_urls.txt        # batch_download.py 的默认 URL 列表
-│   └── test_download_docx_tree.py
+│   ├── sheet_to_xlsx.py         # 使用标准库重建 Excel 工作簿
+│   ├── verify_xlsx_vs_feishu.py # 对比工作簿与飞书原表
+│   ├── document_urls.example.txt # URL 列表模板
+│   └── test_*.py               # 离线回归与集成测试
 └── web/
     └── lark_download_web.py     # 单文件标准库 Web 服务（新增）
 ```
 
 > **为什么仓库根目录就是 skill 目录？**
-> 这样 clone 下来即可安装，`SKILL.md` 里的 `scripts/...` 相对路径永远有效，也不必在仓库里放两份脚本副本。代价是 skill 目录里多了一个 `README.md`——它对 skill 发现没有任何影响（各 Agent 只读 `SKILL.md` 及其引用文件）。若某个工具确实排斥多余文件，用 `python3 scripts/install_skill.py --copy` 可生成只含 `SKILL.md`、`agents/`、`scripts/`、`references/`、`web/` 的精简副本。
+> 这样 clone 下来即可安装，`SKILL.md` 里的 `scripts/...` 相对路径永远有效，也不必在仓库里放两份脚本副本。代价是 skill 目录里多了一个 `README.md`——它对 skill 发现没有任何影响（各 Agent 只读 `SKILL.md` 及其引用文件）。若某个工具确实排斥多余文件，用 `python3 scripts/install_skill.py --copy` 可生成包含发布所需脚本、文档、许可及版本文件的副本。
 
 ---
 
@@ -56,7 +58,7 @@ python3 scripts/check_env.py
 
 - `0` 就绪，可以下载
 - `1` 环境没问题，但需要**登录授权**
-- `2` 缺前置依赖（Python < 3.10 或没有 `lark-cli`）
+- `2` 缺前置依赖（Python < 3.10 或没有 `lark-cli`）或指定输出目录不可写
 
 给 Agent 用时加 `--json`，得到结构化结果：
 
@@ -70,7 +72,7 @@ python3 scripts/check_env.py --json --output-dir ./downloads
 python3 scripts/check_env.py --login          # 打印链接 + 二维码，然后等待浏览器授权
 ```
 
-首次使用需要 Device Flow 授权。脚本把整个流程包好了，你不需要读 `lark-cli` 文档：
+首次使用若显示 `not_configured`，先执行 `lark-cli config init --new` 并在浏览器完成应用配置。已有应用配置时可直接进行下面的 Device Flow 用户授权。
 
 | 场景 | 命令 |
 | --- | --- |
@@ -80,10 +82,10 @@ python3 scripts/check_env.py --login          # 打印链接 + 二维码，然�
 
 说明与注意点：
 
-- 默认申请 `docs,wiki,drive,sheets` 四个域：`docs` 覆盖 Docx 导出，`wiki` 覆盖知识库节点树遍历，`drive` 覆盖附件下载/预览，`sheets` 覆盖电子表格 CSV 导出。整库导出（`download_wiki_space.py`）四个都要用到；确有需要再用 `--domain` 追加或收窄。
-- Token 由 `lark-cli` 保存，本项目的任何脚本**都不读取、不打印、不落盘** token。
+- 默认申请 `docs,wiki,drive,sheets` 四个域：`docs` 覆盖 Docx 导出，`wiki` 覆盖知识库节点树遍历，`drive` 覆盖附件下载/预览，`sheets` 覆盖电子表格 Excel / CSV 导出。整库导出（`download_wiki_space.py`）四个都要用到；确有需要再用 `--domain` 追加或收窄。
+- Token 由 `lark-cli` 保存，本项目使用 CLI 的授权状态与短期设备授权码；访问 token、refresh token 和应用密钥由 CLI 管理。下载 URL 中的文档 token 会出现在归档清单里。
 - Device code 约 **10 分钟**过期；过期就重新跑一次 `--login` 拿新链接，不需要重装任何东西。
-- 用户 token 的 refresh token 也会过期（本机实测遇到过 `missing (refresh token expired)`），此时同样只需重新 `--login`。
+- 用户 token 的 refresh token 也会过期（例如 `missing (refresh token expired)`），此时同样只需重新 `--login`。
 - 需要机器人身份时加 `--identity bot`，但只有在该机器人对所有目标文档都有权限时才有意义；**用户自己的文档请用 `user`**。
 - 旧版 `doc` 节点的纯文本接口还需要一个默认域集合之外的 scope。缺少时脚本会直接打印修复命令：`当前登录缺少该接口所需 scope，重新授权即可：python3 scripts/check_env.py --login --domain docs,wiki,drive,sheets`。这类失败只影响旧版文档，其余类型照常导出。
 
@@ -93,7 +95,7 @@ python3 scripts/check_env.py --login          # 打印链接 + 二维码，然�
 # 单个文档（默认不跟随正文里引用的其他文档，最安全）
 python3 scripts/download_docx_tree.py "https://xxx.feishu.cn/docx/<token>" -o ./downloads
 
-# 递归：连正文中引用/链接的 Docx、Wiki 子文档一起下载
+# 递归：连正文中引用/链接的 Docx、Wiki、Sheets 子文档一起下载
 python3 scripts/download_docx_tree.py "https://xxx.feishu.cn/docx/<token>" -o ./downloads -r --max-docs 50
 
 # 多个独立链接（每行一个 URL，支持 # 注释和空行）
@@ -106,6 +108,22 @@ python3 scripts/download_wiki_space.py --space-id <SPACE_ID> --dry-run          
 ```
 
 单文档/批量输出固定在 `<输出目录>/<根文档 token>/` 下：Markdown 用文档真实标题命名，图片进 `assets/`（递归模式下为 `assets/<token>/`），结果摘要写入 `_download-manifest.json`。
+
+### 电子表格导出
+
+```bash
+python3 scripts/download_docx_tree.py "https://xxx.feishu.cn/sheets/<token>" -o ./downloads
+python3 scripts/download_docx_tree.py "https://xxx.feishu.cn/wiki/<token>" -o ./downloads --sheet-format both
+python3 scripts/verify_xlsx_vs_feishu.py --url "<表格链接>" --xlsx "<导出的文件.xlsx>"
+```
+
+默认输出 `downloads/<token>/<标题>.xlsx`，包含全部子表、值与公式缓存、样式、合并、冻结、隐藏状态、批注、超链接及图片。
+单文档、批量与整库均支持 `--sheet-format xlsx|csv|both`，以及 `--no-sheet-images`。
+Web UI 中可选择表格格式，点击 Excel 文件直接下载。
+Excel 由 Python 标准库本地生成，使用电子表格只读接口及媒体预览接口。授权命令为
+`python3 scripts/check_env.py --login --domain docs,wiki,drive,sheets`。
+简单下拉列表可还原，复杂下拉列表、图表、透视表、筛选器、分组和条件格式存在兼容性限制。
+详细产物及校验方法见 [输出格式](references/output-format.md)。
 
 整库导出输出在 `<输出目录>/<空间名>/` 下，按 wiki 层级镜像目录，并额外生成 `_INDEX.md`（分类层级 + 状态徽标 + 本地相对链接）、`_failures.md`（失败/降级/空/不支持/已跳过）、`_manifest.json`、`_manifest.csv`（UTF-8 带 BOM，Excel 可直接打开）；加 `--resume` 时再写一份 `state.json`。细节见 [`references/output-format.md`](references/output-format.md)。
 
@@ -123,9 +141,9 @@ python3 web/lark_download_web.py --output-dir ~/Downloads/lark
 - **两种模式**（页面顶部切换）：
   - **文档链接**：粘贴多个链接（一行一个，也支持直接粘贴一个 `urls.txt` 的**路径**）、递归开关、输出目录、重试、超时、文档数上限。
   - **知识库空间**：填 `space_id`（可选填某个 `wikcn…` 节点只导子树）、附件策略 `original/preview/skip`、并发数、节点类型过滤、`--resume` / `--flat` 开关、最大节点数——等价于 `download_wiki_space.py` 的常用参数。
-- 实时日志（含 `[title-fallback]` / `[empty]` / 节点级进度）、每个文档或空间的状态卡片（成功/降级/空/失败、图片数、标题回退数）、文件列表与文本预览（Markdown/CSV/HTML）、一键打包 ZIP。
-- **登录面板**：页面顶部显示当前环境与登录状态，点「授权登录」直接给出授权链接和二维码，授权完成点「我已完成授权」即收尾，全程不用切终端。
-- **安全**：默认只监听 `127.0.0.1`，因为服务会以当前登录用户的身份执行 `lark-cli`。绑定非回环地址必须显式加 `--allow-remote`，请只在可信网络下使用。
+- 实时日志（含 `[title-fallback]` / `[empty]` / 节点级进度）、每个文档或空间的状态卡片（成功/降级/空/失败、图片数、标题回退数）、文件列表、文本预览（Markdown/CSV/TXT/HTML）、二进制文件下载及 ZIP 打包。
+- **登录面板**：页面顶部显示当前环境与登录状态，点「授权登录」直接给出授权链接和二维码，授权完成点「我已完成授权」即收尾。首次应用配置需先在终端执行 `lark-cli config init --new`。
+- **安全**：默认只监听 `127.0.0.1`，因为服务会以当前登录用户的身份执行 `lark-cli`。绑定非回环地址必须显式加 `--allow-remote`。服务本身未提供登录认证，远程部署需通过具备访问控制的反向代理或受信网络入口。
 - 任务只存在内存里，服务重启即清空；文件预览/ZIP 做了目录逃逸校验，只允许访问该任务输出目录内的文件。
 
 ---
@@ -146,14 +164,13 @@ python3 web/lark_download_web.py --output-dir ~/Downloads/lark
 2. 读取 SKILL.md，按其中说明操作；不要自己重写下载逻辑。
 3. 运行 python3 scripts/check_env.py --json。
    - 退出码 0：环境就绪，继续第 4 步。
-   - 退出码 1：需要登录，执行 python3 scripts/check_env.py --login，
+   - 退出码 1：按环境报告的提示完成应用配置或登录，执行 python3 scripts/check_env.py --login，
      把授权链接和二维码发给我，我完成后你再收尾（--device-code）。
    - 退出码 2：按输出的 fix 提示安装依赖（如 npm install -g @larksuite/cli）后重试。
-4. 用下面 3 个文档做批量下载自测，输出目录用 ./downloads：
-   https://example.feishu.cn/docx/DocxTokenA
-   https://example.feishu.cn/docx/DocxTokenB
-   https://example.feishu.cn/docx/DocxTokenC
-   再跑一次整库导出的计划态验证（不下载、不写文件）：
+4. 先运行无需飞书账号的离线测试（在仓库克隆目录执行）：
+   python3 -m unittest discover -s scripts -p "test_*.py"
+   真实下载验证请使用我提供且已授权的 Docx、Wiki 或 Sheets 链接。
+   如提供了知识库 ID，可预演整库导出：
    python3 scripts/download_wiki_space.py --space-id <SPACE_ID> --dry-run --max-nodes 20
 5. 报告：绝对输出目录、成功文档数、图片数、失败 URL 及原因、退出码。
    任何图片失败都视为未完整下载，不要声称"全部完成"。
@@ -228,16 +245,18 @@ python3 scripts/install_skill.py --project /path/to/repo            # 装到某�
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `URL` / `--url URL` | 必填 | 根文档 Docx 或 Wiki 链接，两种写法互斥 |
+| `URL` / `--url URL` | 必填 | 根文档 Docx、Wiki 或 Sheets 链接，两种写法互斥 |
 | `-o, --output-dir DIR` | 当前工作目录 | 下载父目录，内容落在 `DIR/<根token>/` |
-| `-r, --recursive` | 关 | 递归下载正文中链接/引用的 Docx、Wiki 子文档 |
+| `-r, --recursive` | 关 | 递归下载正文中链接/引用的 Docx、Wiki、Sheets 子文档 |
 | `-i, --identity user\|bot` | `user` | 调用 `lark-cli` 的身份 |
 | `--retries N` | `2` | 失败重试次数；认证/参数/权限错误不重试 |
 | `--timeout SECONDS` | `120` | 单次请求超时 |
 | `--max-docs N` | `0`（不限） | 递归模式下的文档数上限 |
 | `--lark-cli PATH` | `lark-cli` | 指定可执行文件，亦可用环境变量 `LARK_CLI` |
+| `--sheet-format xlsx\|csv\|both` | `xlsx` | 表格导出格式 |
+| `--no-sheet-images` | 关 | 跳过 Excel 中的图像 |
 
-`batch_download.py`：`-f/--urls-file`（默认脚本旁的 `document_urls.txt`）、`-o/--output-dir`，其余同上。它按列表顺序逐个调用 `download_docx_tree.py`，**不递归**，单个失败会继续，最后统一汇总。
+`batch_download.py`：`-f/--urls-file`（默认脚本旁的 `document_urls.txt`，可复制 `document_urls.example.txt` 创建本地列表）、`-o/--output-dir`，其余同上。它按列表顺序逐个调用 `download_docx_tree.py`，**不递归**，单个失败会继续，最后统一汇总。
 
 `download_wiki_space.py`（整库导出）：
 
@@ -248,6 +267,8 @@ python3 scripts/install_skill.py --project /path/to/repo            # 装到某�
 | `-o, --output-dir DIR` | 当前工作目录 | 父目录，内容落在 `DIR/<空间名>/` |
 | `--space-name NAME` | 自动探测 | 覆盖探测到的空间名（决定输出目录名） |
 | `--types a,b,c` | 全部已知类型 | 逗号分隔的节点类型白名单 |
+| `--sheet-format xlsx\|csv\|both` | `xlsx` | 表格导出格式 |
+| `--no-sheet-images` | 关 | 跳过表格图片 |
 | `--attachments original\|preview\|skip` | `original` | 附件策略：原件（被拒时回退预览）/ 只取预览 / 跳过 |
 | `--workers N` | `4` | 并行节点数；飞书接口有频率限制，调大反而会间歇性失败（最小 1） |
 | `--max-nodes N` | `0`（不限） | 遍历节点数上限，触发即视为提前停止 |
@@ -292,7 +313,7 @@ Markdown 会被规范化：`<title>` 转 H1、`<callout>` 降级为带 emoji 的
 **警告语义（1.2.0 修正，1.2.1 统一命名）**：标题读不出来不再是失败。文件名按 `<title>` 元素 → `wiki +node-get` 节点元数据（wiki 文档）→ `drive +inspect` 文档元数据（docx 等，**一次轻量元数据调用，不是整篇重导**）→ `未命名-<token[:8]>` 的顺序回退（该占位名与整库导出完全一致，见 1.2.1 的 B4），stderr 打印 `[title-fallback]` 并注明标题来源，manifest 记入 `title_fallbacks` / `title_fallback_count`（每条含 `source`：`wiki-node-get` / `drive-inspect` / `token`）。正文为空的文档同理：`[empty]` 打印、记入 `empty_documents` / `empty_count`、`documents[]` 里 `status: "empty"`，退出码仍为 `0`。汇总行形如：
 
 ```text
-summary: output=... downloaded=N failed=N images=N image_failed=N title_fallback=N empty=N recursive=False limited=False
+summary: output=... downloaded=N failed=N images=N image_failed=N title_fallback=N empty=N recursive=False limited=False sheets=N sheet_images=N
 ```
 
 ### 整库导出（`download_wiki_space.py`）
@@ -304,11 +325,11 @@ summary: output=... downloaded=N failed=N images=N image_failed=N title_fallback
 ├── _manifest.json     机器可读，逐节点一条
 ├── _manifest.csv      UTF-8 带 BOM，Excel 可直接打开
 ├── state.json         仅 --resume 时写，记录已完成节点
-├── 示例文档/
+├── 示例分类/
 │   ├── _分类页.md                容器节点自身的正文
 │   ├── 附件样例.docx
 │   ├── 示例文档.md
-│   ├── assets/示例文档/image-001.png
+│   ├── assets/DocumentToken/image-001.png
 │   └── 子分类/
 └── 另一个文档.md
 ```
@@ -316,108 +337,57 @@ summary: output=... downloaded=N failed=N images=N image_failed=N title_fallback
 命名规则：非法字符 `/ \ : * ? " < > |` 与控制字符替换为 `_`，去掉首尾空格和点，长度上限 90 字符；空标题变成 `未命名-<node_token[:8]>`；同目录重名追加 `--<node_token[:10]>`；容器节点自身正文写进 `<目录>/_分类页.md`，因此 `<目录>/` 与 `<目录>.md` 不会同时出现。`_INDEX.md` 的链接使用 CommonMark 尖括号形式 `[标题](<路径>)`，因为真实文件名里含空格和半角 `)`；`_manifest.csv` 写成 UTF-8 **带 BOM**，避免 Excel 打开时中文乱码。
 
 **子表命名（1.2.1 修 B1）**：`sheets +workbook-info` 的真实字段是 `sheet_name`（没有 `title`），
-多子表工作簿导出为 `<文档名>__<子表名>.csv`，例如 `示例工作簿__总览.csv`、`示例工作簿__上海.csv`；
-`nodes[].sheets` 保留 `sheet_id → sheet_name → file` 的完整映射，`_manifest.csv` 的 `sheets` 列也会列出子表名。
-隐藏子表跳过；只有当同名子表真的冲突时才追加 `--<sheet_id[:10]>`。
+默认每个工作簿输出一个 .xlsx，包含隐藏子表。使用 `--sheet-format csv` 时，多子表工作簿导出为 `<文档名>__<子表名>.csv`，例如 `示例工作簿__总览.csv`、`示例工作簿__明细.csv`；
+`nodes[].sheets` 保留子表 ID、原名、工作簿内名称、隐藏状态以及可选 CSV 路径，`_manifest.csv` 的 `sheets` 列也会列出子表名。
+CSV 模式跳过隐藏子表；只有当同名子表真的冲突时才追加 `--<sheet_id[:10]>`。
 
 **文件数与体积口径（1.2.1 修 B2）**：manifest 的 `file_count` / `total_size_bytes` 现在是**磁盘实况**，
 含 docx 节点下载的图片（`assets/<token>/`）与附件原件，并按
 `disk_file_count` / `node_file_count` / `asset_count` / `node_size_bytes` / `asset_size_bytes` 给出拆分；
 每个 docx 节点还有自己的 `asset_count` / `asset_size_bytes`。
 本工具自己的台账文件（`_INDEX.md`、`_failures.md`、`_manifest.*`、`state.json`）不计入，保证数字不随测量时机变化。
-`_INDEX.md` 与 summary 会写成「节点产物 N + 图片等资源 M」两段式，避免把 51.3 MB 的归档误读成 72.3 MB 的缺失。
+`_INDEX.md` 与 summary 会写成「节点产物 N + 图片等资源 M」两段式。Excel 内嵌图片计入工作簿体积，独立图片计入资源体积。
 
 **断点续传（1.2.1 改进 B3）**：检查点只在带 `--resume` 运行时写入；若 `--resume` 找不到可用 `state.json`
 （不存在或与本轮参数不匹配），会明确提示本次不会跳过任何节点——**失败重跑请从一开始就加 `--resume`**；
 反之若存在 `state.json` 却没加 `--resume`，也会提示本次将重新处理全部节点。
 
-各类型处理方式：`docx` → Markdown + 本地图片（复用 `download_tree()`，不存在第二份下载实现）；`doc`（旧版）→ `GET /open-apis/doc/v2/<obj_token>/raw_content` 纯文本，写成 `<名字>.md` 并在文件顶部显式警告全部格式（加粗、表格、图片、编号）已丢失，manifest 方法为 `legacy-raw-content`；`sheet` → 按可见子表各导出一个 CSV（取自 `data.annotated_csv`，隐藏子表跳过，单子表为 `<名字>.csv`，多子表为 `<名字>__<子表名>.csv`）；`file`（附件）→ `lark-cli drive +download` 取原件，被拒时回退 `drive +preview --list-only` 再按 `--type source_file|pdf|pdf_lin|html` 取预览，`source_file` 命中按真名保存为 `ok`，其他预览存成 `<名字>__preview.pdf` 并记为 `partial` / `fallback: "preview-<type>"`；`bitable`/`mindnote`/`slides`/`whiteboard` 与未知类型记为 `unsupported` 写进 `_failures.md`，不会被静默跳过。
+各类型处理方式：`docx` → Markdown + 本地图片（复用 `download_tree()`，不存在第二份下载实现）；`doc`（旧版）→ `GET /open-apis/doc/v2/<obj_token>/raw_content` 纯文本，写成 `<名字>.md` 并在文件顶部显式警告全部格式（加粗、表格、图片、编号）已丢失，manifest 方法为 `legacy-raw-content`；`sheet` → 默认导出 Excel 工作簿（全部子表），可选 CSV（取自 `data.annotated_csv`，隐藏子表跳过，单子表为 `<名字>.csv`，多子表为 `<名字>__<子表名>.csv`）；`file`（附件）→ `lark-cli drive +download` 取原件，被拒时回退 `drive +preview --list-only` 再按 `--type source_file|pdf|pdf_lin|html` 取预览，`source_file` 命中按真名保存为 `ok`，其他预览存成 `<名字>__preview.pdf` 并记为 `partial` / `fallback: "preview-<type>"`；`bitable`/`mindnote`/`slides`/`whiteboard` 与未知类型记为 `unsupported` 写进 `_failures.md`，不会被静默跳过。
 
 附件状态语义：`ok` 取到原件，`partial` 用预览件代替原件，`failed` 原件被拒且没有任何预览候选，`skipped` 由 `--attachments skip` 主动跳过。`--attachments preview` 会跳过取原件的步骤直接走预览链。
 
 | 退出码 | 含义 |
 | --- | --- |
-| `0` | 没有任何节点失败 |
-| `1` | 至少一个节点失败，或 `--max-nodes` 提前停止遍历 |
+| `0` | 导出完成，允许附件预览降级和不支持类型 |
+| `1` | 节点或图片失败、CSV 子表失败、遍历失败或提前停止 |
 | `2` | 参数非法，或一个可遍历的节点都没有 |
 
-`_manifest.json` 顶层字段：`version`、`space_id`、`space_name`、`root_node_token`、`output_dir`、`generated_at`、`flat`、`attachments`、`identity`、`complete`、`total_nodes`、`file_count`、`total_size_bytes`、`counts`（`ok`/`partial`/`empty`/`failed`/`unsupported`/`skipped`）、`limited`、`issues`、`nodes[]`；`nodes[]` 每条含 `node_token`、`obj_token`、`obj_type`、`title`、`path`（数组）、`depth`、`is_container`、`status`、`method`、`local_file`、`size_bytes`、`images`、`detail`、`url`，预览附件另有 `fallback`/`preview_type`，多子表工作簿另有 `files`。`complete` 仅在无节点失败且遍历未被截断时为 `true`。
-
----
-
-## 参考脚本的一致性核对
-
-`tmp/` 里原有的两份参考材料（`lark-docx-batch-download/` 与 `20260717-飞书文档批量下载skill/lark-docx-batch-download/scripts/`）中的脚本**完全一致**，已用 md5 核对：
-
-| 文件 | md5 | 结果 |
-| --- | --- | --- |
-| `batch_download.py` | `c2e1b3bc88261948e2f0079dfe8ccc3f` | 两份相同 |
-| `download_docx_tree.py` | `8ae3a3140a0c1b1b89324a40fb7aca8c` | 两份相同 |
-
-因此本仓库只保留**一份**权威副本放在 `scripts/`，不再保留第二份拷贝；skill 目录通过"仓库根目录即 skill 目录"的方式直接使用这份脚本，从机制上杜绝版本分叉。（`tmp/` 已由 `.gitignore` 忽略，仅作本地参考资料。）
-
-关于这两份脚本与上方基线的当前关系：
-
-- `scripts/batch_download.py` 仍然与参考材料**内容逐字节一致**：参考文件是 CRLF、仓库里由 `.gitattributes` 的 `* text=auto eol=lf` 统一为 LF，把参考文件去掉 CR 后的 md5 与工作区文件相同（`ac96f76de8eb5793f979e5d95838a85f`），差异只是换行符。
-- `scripts/download_docx_tree.py` **不再与基线逐字节一致**：它现在是基线的**超集**，承载了 P5/1.2.0 的缺陷修复与新能力（标题回退链、空文档、新的 manifest 字段与可复用函数 `run_lark_cli()` / `cli_error_details()` / `is_permission_error()` / `fetch_wiki_node_title()` / `fallback_document_title()`、`download_tree()` 的 `group_assets` 参数），完整清单见 [`CHANGELOG.md`](CHANGELOG.md)。退出码契约保持向后兼容，`title_failures` / `title_failed_count` 仍作为别名存在。
-- 新增的 `scripts/download_wiki_space.py` 没有对应的参考材料，它复用 `download_tree()` 与 `run_lark_cli()`，因此下载实现仍然只有一份。
+`_manifest.json` 顶层字段：`version`、`space_id`、`space_name`、`root_node_token`、`output_dir`、`generated_at`、`flat`、`attachments`、`identity`、`complete`、`total_nodes`、`file_count`、`total_size_bytes`、`counts`（`ok`/`partial`/`empty`/`failed`/`unsupported`/`skipped`）、`limited`、`issues`、`nodes[]`；`nodes[]` 每条含 `node_token`、`obj_token`、`obj_type`、`title`、`path`（数组）、`depth`、`is_container`、`status`、`method`、`local_file`、`size_bytes`、`images`、`detail`、`url`，预览附件另有 `fallback`/`preview_type`，多子表工作簿另有 `files`。`complete` 要求无节点、图片、CSV 子表及遍历失败，且未提前停止。
 
 ---
 
 ## 开发与自测
 
 ```bash
-python3 -m py_compile scripts/*.py web/lark_download_web.py   # 语法检查
-python3 -m unittest discover -s scripts -p "test_*.py" -v     # 单元测试（含 test_download_wiki_space.py）
-python3 scripts/check_env.py --output-dir /tmp/x              # 环境自检
-python3 scripts/check_env.py --version                        # 读取 VERSION
-python3 scripts/install_skill.py --dry-run                    # skill 校验 + 安装预演
-python3 scripts/download_wiki_space.py --space-id X --dry-run # 整库导出计划态
-python3 web/lark_download_web.py --port 8765                  # Web 服务
+python3 -m py_compile scripts/*.py web/*.py
+python3 -m unittest discover -s scripts -p "test_*.py" -v
+python3 scripts/check_env.py --version
+python3 scripts/install_skill.py --dry-run
+python3 scripts/test_sheet_to_xlsx.py --benchmark temp/benchmark
 ```
 
-端到端实测（2026-09-18 / 1.2.0 复核 2026-09-21，均在用户身份授权后）：
+离线测试覆盖 Docx 下载、递归、标题回退、图片、旧版 Doc、附件预览、Wiki 遍历与断点续传、CSV 兼容、Excel 样式及结构、公式缓存、图片、分块重读和命令行入口。压力测试使用构造的数据，42 个子表、15,078 个非空值、67 张 PNG 图片，逐格与结构校验无差异。实时接口的读取耗时取决于网络和权限。
 
-- 单文档下载：`DocxTokenA` → `示例旅游文档.md`，exit 0。
-- 批量下载 3 个文档：全部成功，图片 25 + 4 张，`image_failed=0`。
-- 标题回退（1.2.0 修复验证）：`docx/DocxTokenC` 的 markdown 导出没有 `<title>`
-  （v1.1 靠整篇重导 XML 才拿到标题）→ 现在由 `drive +inspect` 元数据取回
-  `示例技术文档：跨平台测试.md`，`title_fallback=1`、`complete=True`、**exit 0**。
-- 递归模式：CLI `-r --max-docs 4` 正常执行（这 3 篇文档正文中没有 Docx/Wiki 子文档链接，因此未产生子文档）。
-- **整库导出**：`--space-id 7000000000000000002`（示例知识库，5 个 docx 节点）→
-  `_INDEX.md` / `_failures.md` / `_manifest.json` / `_manifest.csv` 齐全，`ok=5 complete=True exit 0`；
-  嵌套层级用 `示例知识库`（10 节点、含 2 层容器）验证，容器正文正确落在 `<目录>/_分类页.md`。
-- **附件与表格**（用真实 token 定向验证）：`sheets +csv-get` 导出 `示例工作簿.csv`（`data.annotated_csv` 字段命中）；
-  `drive +download` 取回真实附件原件（52 KB）；无预览候选的类型正确落到 `failed` 分支。
-- **Web 服务**：文档模式批量任务 `ok=3`、预览/ZIP/取消/目录逃逸校验（404）全部通过；
-  知识库模式任务识别 `wiki-space://<id>`，`_INDEX.md`、`_manifest.csv`、文件列表与 ZIP 均正常。
-- Skill 安装：`~/.dsh/skills/lark-docs-to-md`（符号链接）被 DeepSeek Harness 立即识别并成功加载，
-  更新 `description` 后目录热更新生效。
+真实表格验收请使用自己的授权链接，执行导出和 `verify_xlsx_vs_feishu.py`。该脚本独立重读飞书的值，并比较工作簿的公式缓存、合并、冻结、隐藏状态、列宽和行高。
 
-1.2.0 的缺陷修复与新特性由单元测试覆盖（`scripts/test_download_docx_tree.py` 14 项 +
-`scripts/test_download_wiki_space.py` 21 项 = 35 项，`python3 -m unittest discover -s scripts -p "test_*.py"` 全绿），
-包括标题回退（`drive-inspect` / 节点元数据 / `未命名-<token[:8]>`）、空文档写入但不影响退出码、
-重名子表不互相覆盖、多子表按 `sheet_name` 命名、`drive +download` 未落盘判失败、
-归档文件数/体积包含图片、`--resume` 能区分「没有检查点」与「无需跳过」、整库导出的命名与 manifest 断言。
+## 本地数据与发布
 
-**独立验收（用户侧，2026-09-21）**：`示例知识库`（space `7000000000000000001`，279 节点）全量回归
-与本仓库实现逐位吻合——`ok=172 / partial=103 / empty=2 / failed=2`；图片 136 个、附件 113 个
-做 MD5 多重集比对，**零缺失、零重复**；Markdown 内部链接 409 条、断链 0；16 篇旧版 doc 全部
-`legacy-raw-content` 成功；8 子表工作簿、`--flat`、`--attachments skip/preview`、`--max-nodes`、
-退出码契约（含失败子树 → `EXIT=1`）逐项通过。该报告提出的 5 个问题已在 1.2.1 修复。
+建议使用 `downloads/`、`temp/` 或仓库外的目录保存下载结果与校验报告。批量 URL 列表从 `scripts/document_urls.example.txt` 复制到本地 `scripts/document_urls.txt`，本地列表已被 Git 忽略。应用配置与凭证保留在 CLI 自己的配置目录。示例链接、节点 ID 和文件名均为虚构值。
 
-1.2.1 本机复核：真实 8 子表工作簿（`示例工作簿`、`示例工作簿二`）导出为
-`示例工作簿__总览.csv` 等可读名并带 `sheets` 映射；归档统计与 `find`/`du` 口径一致（排除台账文件）；
-`--resume` 首跑给出「未找到可用的 state.json」提示、二跑正确「跳过 5 个已完成节点」。
-
-仍有限制：本机登录缺少旧版 `doc` 的 `raw_content` scope（`missing_scope`），
-因此**旧版 doc 的纯文本导出在本环境只有 mock 测试覆盖**（用户侧账号已真实跑通 16/16）；
-本机可访问的知识库里没有带图片的 wiki 空间，图片计入统计这部分由单元测试覆盖。
+发布前检查 `git status --short` 和待提交内容，避免将真实文档、个人 URL、校验报告、应用密钥或设备授权码一同提交。
 
 ## License
 
 [MIT](LICENSE) © 2026 RoverTang
 
-选择 MIT 的原因：这个仓库的定位是"给人用、也给 Agent 装的工具"，MIT 是最宽松、最通用、附加条件最少的许可——允许任何人不带负担地复制、修改、商用、再分发，也能被放进闭源项目；它兼容几乎所有下游许可，不需要像 GPL 那样传递传染性，也不需要像 Apache-2.0 那样附带 NOTICE 文件维护义务。对脚本 + skill 这种希望被到处引用、被 Agent 自动抓取安装的项目，MIT 的分发阻力最小。
-
-`SKILL.md` 的 `license` 字段已同步为 `MIT`（该字段在 Agent Skills 规范与各 Agent 的白名单内，可安全保留）。
+许可全文见 [LICENSE](LICENSE)。

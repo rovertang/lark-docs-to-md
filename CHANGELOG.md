@@ -3,26 +3,32 @@
 本项目的所有重要变更都记录在这里，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [1.3.0] - 2026-11-27
 
-暂无。
+- 新增电子表格 Excel (.xlsx) 导出，支持单文档 Sheets / Wiki URL、整库与 Web UI。
+- 保留 CSV 模式，新增 `--sheet-format xlsx|csv|both` 和 `--no-sheet-images`。
+- 使用 Python 标准库重建工作簿，保留隐藏表、样式、公式缓存、结构、批注、链接、图片和简单下拉列表。
+- 新增逐格校验脚本与接口响应集成测试，更新 manifest、索引、续传参数及授权提示。
+- 修正应用初始化提示、输出目录自检、Web 授权域和整库结果定位。
+- 修复整库遍历、图像、CSV 子表失败的完整性判断，以及多产物节点的文件计数。
+- 安装器使用显式发布文件清单，携带 VERSION，跳过私有 URL 列表和临时产物；校验失败时停止安装。
+- 清理公开说明中的真实文档标识、内部路径和业务样例，提供虚构 URL 模板。
 
 ## [1.2.1] - 2026-09-21
 
-修复 v1.2.0 验收测试报告（`示例知识库` 279 节点全量回归，ok=172 / partial=103 / empty=2 / failed=2）
-提出的 5 个问题。回归基线与独立实现逐位吻合，本版只修缺陷，不改变既有能力边界。
+修复 v1.2.0 整库验收提出的 5 个问题。回归基线与独立实现逐位吻合，本版只修缺陷，不改变既有能力边界。
 
 ### 修复
 
 - **B1（中高）多子表工作簿丢失子表名**：真实的 `lark-cli sheets +workbook-info` 返回字段是
   **`sheet_name`**，没有 `title`；旧代码先读 `title`，于是多子表全部落到不可读的 `sheet_id`，
-  导出成 `示例工作簿__SheetA.csv` 这类文件，子表名到文件的映射彻底丢失。
+  导出成 `示例工作簿__SheetId.csv` 这类文件，子表名到文件的映射彻底丢失。
   现在按 `sheet_name` → `sheetName` → `title` → `sheet_id` 取值，并新增
   `sheets: [{sheet_id, sheet_name, file}]` 记录，即使将来再出现命名碰撞也能追溯；
   `detail` 里也会列出子表名。（单子表工作簿走 `final` 分支，所以旧自测没暴露该问题。）
 - **B2（中）`_INDEX.md` 与 summary 的文件数/体积少算图片**：旧实现只统计「有产物的节点数」和
   节点自身产物的字节数，docx 节点下载的图片（`assets/<token>/`）完全没计入——
-  279 节点归档实测 277 个 / 51.3 MB，而磁盘实况是 424 个 / 72.3 MB，看起来小了 29%，
+  归档统计少计算了独立图片文件，
   容易被误判成"图片没下下来"。
   现在 `file_count` / `total_size_bytes` 表示**磁盘实况**，并另外给出
   `disk_file_count` / `disk_size_bytes` / `node_file_count` / `node_size_bytes` /
@@ -69,7 +75,7 @@
   换成只取元数据的 `drive +inspect`；死代码 `title_from_document()` 一并删除，
   休眠的 `document["title"]` 分支现在有注释说明其存在原因。
   > 实测修正：改进文档 D4 断言"XML 重抓完全无效"。这对 **wiki** 文档成立，但对 **docx** 不成立——
-  > `docx/DocxTokenC` 的 markdown 导出没有 `<title>`，标题只能靠第二次调用取得。
+  > `某 Docx 文档` 的 markdown 导出没有 `<title>`，标题只能靠第二次调用取得。
   > 因此没有直接删掉了事，而是替换成零下载量的元数据接口，标题质量不退化。
 - **空文档不再算作失败**：正文为空白（`content.strip() == ""`）的文档记为 `empty`，
   进入 `empty_documents`，在 `documents[]` 里 `status: "empty"`，但它不是失败，退出码保持 `0`。
@@ -128,7 +134,3 @@
   `title_fallbacks` / `title_fallback_count` 的向后兼容别名存在。
 - 标题回退和空文档不再影响退出码，只写进 manifest 并打印到 stderr；
   依赖旧行为把标题回退当失败来判断"未完整"的调用方，需要改读 `title_fallbacks` / `empty_documents`。
-
-[未发布]: https://github.com/rovertang/lark-docs-to-md/commits/main
-[1.2.1]: https://github.com/rovertang/lark-docs-to-md/releases/tag/v1.2.1
-[1.2.0]: https://github.com/rovertang/lark-docs-to-md/releases/tag/v1.2.0

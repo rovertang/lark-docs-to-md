@@ -1,15 +1,16 @@
 ---
 name: lark-docs-to-md
-description: "Download Feishu/Lark Docx or Wiki documents as offline Markdown with local images - single URL, URL-list batch, recursive child documents, or a whole wiki space (knowledge base) with legacy docs, spreadsheets and attachments. Includes a local web UI. Use when given feishu.cn / larksuite.com /docx/ or /wiki/ URLs or a wiki space id and asked to download, archive, export or mirror them, including 批量下载飞书文档, 导出飞书知识库, 递归下载子文档, 下载文档图片. Not for Base, mindnotes, slides or whiteboards."
+description: "Export Feishu/Lark Docx and Wiki documents to Markdown with images, and Sheets to Excel or CSV. Supports single links, batch lists, recursive linked documents and whole wiki spaces with legacy docs and attachments. Includes a local web UI. Use for /docx/, /wiki/, /sheets/ URLs or wiki space IDs, 飞书文档下载, 知识库导出, 电子表格导出 Excel, 批量下载飞书文档."
 metadata:
-  short-description: "Export Lark Docx/Wiki documents to offline Markdown"
-  version: "1.2.1"
+  short-description: "Export Lark documents to Markdown and Sheets to Excel"
+  version: "1.3.0"
 license: MIT
 ---
 
 # Lark Docx to Markdown
 
-Export Feishu/Lark Docx and Wiki pages to offline Markdown plus local images, by
+Export Feishu/Lark Docx and Wiki pages to offline Markdown plus local images,
+and spreadsheets to Excel or CSV, by
 driving the local `lark-cli`. Everything runs through the scripts bundled in this
 skill directory; there is no build step and no third-party Python package.
 
@@ -25,8 +26,7 @@ python3 scripts/check_env.py --json     # machine-readable report (exit 0 = read
 
 Interpret the exit code: `0` ready, `1` login required, `2` prerequisite missing.
 
-If login is required, guide the user through the device flow instead of asking
-them to read CLI docs:
+If the report says `not_configured`, run `lark-cli config init --new` and let the user finish browser setup. Then guide the user through the device flow:
 
 ```bash
 python3 scripts/check_env.py --login                # prints URL + QR, then waits
@@ -45,16 +45,16 @@ All commands are relative to this skill directory; resolve it before running.
 One document, no recursion (default and safest):
 
 ```bash
-python3 scripts/download_docx_tree.py "<docx-or-wiki-url>" --output-dir "<dir>"
+python3 scripts/download_docx_tree.py "<docx-wiki-or-sheets-url>" --output-dir "<dir>"
 ```
 
-Recursive: also download Docx/Wiki documents linked or cited from the page:
+Recursive: also download Docx/Wiki/Sheets documents linked or cited from the page:
 
 ```bash
-python3 scripts/download_docx_tree.py "<docx-or-wiki-url>" --output-dir "<dir>" --recursive
+python3 scripts/download_docx_tree.py "<docx-wiki-or-sheets-url>" --output-dir "<dir>" --recursive
 ```
 
-Several independent URLs (same as the web UI's list mode, no recursion):
+Several independent URLs (same as the web UI's list mode, no recursion). Copy `scripts/document_urls.example.txt` to a local URL list and fill it with authorized links:
 
 ```bash
 python3 scripts/batch_download.py --urls-file "<urls.txt>" --output-dir "<dir>"
@@ -63,7 +63,7 @@ python3 scripts/batch_download.py --urls-file "<urls.txt>" --output-dir "<dir>"
 A whole wiki space (knowledge base), when the user names a space rather than a
 single page. This walks the wiki node tree, mirrors the classification hierarchy
 on disk, and exports every node type it can (`docx` to Markdown plus local
-images, legacy `doc` as plain text, `sheet` to one CSV per visible sub-sheet,
+images, legacy `doc` as plain text, `sheet` to Excel by default (CSV optional),
 attachments original-first, everything else listed as unsupported):
 
 ```bash
@@ -79,10 +79,9 @@ API failures), `--resume` (reuse `state.json` and skip finished nodes),
 The space export writes `<output-dir>/<space name>/` with `_INDEX.md` (tree plus
 status badges), `_failures.md` (failed / degraded / empty / unsupported /
 skipped), `_manifest.json`, `_manifest.csv` (UTF-8 with BOM, so Excel opens
-Chinese correctly) and `state.json` when `--resume` is used. Multi-sheet
-workbooks become one CSV per visible sub-sheet named after the sub-sheet
-(`<doc>__<sheet name>.csv`, with the `sheet_id -> sheet_name -> file` mapping kept
-in `nodes[].sheets`); the reported file counts and sizes cover images and
+Chinese correctly) and `state.json` when `--resume` is used. Workbooks become one .xlsx containing all sub-sheets, including hidden ones.
+With `--sheet-format csv` each visible sub-sheet becomes a CSV
+(`<doc>__<sheet name>.csv`); the manifest retains the sub-sheet mapping. The reported file counts and sizes cover images and
 attachments, not just the node products. `--resume` without an existing
 `state.json` cannot skip anything and now says so explicitly.
 
@@ -95,18 +94,42 @@ python3 web/lark_download_web.py            # prints http://127.0.0.1:8765/
 python3 web/lark_download_web.py --open --port 9000
 ```
 
-The web service binds `127.0.0.1` only, keeps every job in memory, streams the
+The web service binds `127.0.0.1` by default, keeps every job in memory, streams the
 child-process log to the page, lists and previews the generated files, and offers
-a ZIP of the results. Never bind it to a public address without the user's
-explicit consent.
+a ZIP of the results. The service has no built-in authentication. Use an authenticated access layer for remote deployments.
 
 Output always lands in `<output-dir>/<root-token>/` with the document title as
-the Markdown filename, `assets/` (or `assets/<token>/` when recursive) for
+the Markdown or Excel filename, `assets/` (or `assets/<token>/` when recursive) for
 images, and `_download-manifest.json` for the machine-readable result.
 
 Useful options: `--retries N` (default 2), `--timeout SECONDS` (default 120),
 `--max-docs N` (recursive safety cap, 0 = unlimited), `--identity user|bot`
 (default `user`), `--lark-cli PATH` (or `$LARK_CLI`).
+
+## Export spreadsheets
+
+```bash
+python3 scripts/download_docx_tree.py "<sheets-or-wiki-url>" -o "<dir>"
+python3 scripts/download_docx_tree.py "<sheets-or-wiki-url>" -o "<dir>" --sheet-format both
+python3 scripts/verify_xlsx_vs_feishu.py --url "<sheets-or-wiki-url>" --xlsx "<file.xlsx>"
+```
+
+Document, batch and space export accept `--sheet-format xlsx|csv|both` (default
+xlsx) and `--no-sheet-images`. The Web UI offers the same options and downloads
+.xlsx files directly. Sheets use read-only workbook metadata, cells, structure,
+floating-image and media-preview APIs. Authorize with
+`python3 scripts/check_env.py --login --domain docs,wiki,drive,sheets`.
+Required spreadsheet scopes are `sheets:spreadsheet.meta:read`,
+`sheets:spreadsheet:read`, `wiki:node:retrieve` (for wiki links), and
+`docs:document.media:download` (for image previews).
+
+Excel contains values, formula caches, styles, hyperlinks, notes, merges,
+frozen panes, hidden rows/columns/sheets and images. Simple list validation
+is supported. Charts, pivot tables, filters, groups and conditional formatting
+are omitted. Rich text with multiple links is flattened to cell text, and
+complex dropdowns may be omitted with a warning. Default-height image rows
+may be expanded up to 60 pixels. Sheet names are sanitized for Excel and
+all-hidden workbooks retain one visible sheet.
 
 ## Report
 
@@ -122,13 +145,11 @@ Useful options: `--retries N` (default 2), `--timeout SECONDS` (default 120),
   document whose exported body is blank is logged as `[empty]`. Both are recorded
   in the manifest and printed to stderr, and the run still exits `0`. Do not
   report either one as a failure.
-- `scripts/download_wiki_space.py` has its own exit codes: `0` when no node
-  failed, `1` when at least one node failed or `--max-nodes` stopped the walk
-  early, `2` for invalid arguments or nothing walkable. Read `_failures.md` and
+- `scripts/download_wiki_space.py` has its own exit codes: `0` when the export completes, `1` when a node, image, CSV sub-sheet or walk failed, or `--max-nodes` stopped the walk early, `2` for invalid arguments or nothing walkable. Read `_failures.md` and
   `_manifest.json` before claiming a full archive.
 - Read `_download-manifest.json` when the user needs source-to-file mappings or
   failure reasons; it records `failures`, `image_failures`, `documents[]`
-  (each with `status: "ok"|"empty"`, `empty`, `title_fallback`),
+  (each with `status: "ok"|"empty"|"partial"`, `empty`, `title_fallback`),
   `title_fallbacks`, `empty_documents`, and the legacy aliases `title_failures`
   / `title_failed_count`.
 - Do not claim a full archive when a document failed: descendants reachable only

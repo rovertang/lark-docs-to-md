@@ -1,4 +1,4 @@
 interface:
-  display_name: "Lark Docx to Markdown"
-  short_description: "Export Lark Docx/Wiki docs to offline Markdown with images"
-  default_prompt: "Use $lark-docs-to-md to download this Feishu Docx or Wiki URL as offline Markdown with local images."
+  display_name: "Lark Docs to Markdown and Excel"
+  short_description: "Export Feishu/Lark documents, wiki spaces and spreadsheets"
+  default_prompt: "Use $lark-docs-to-md to export this Feishu/Lark document or spreadsheet locally."

@@ -388,7 +388,7 @@ class DownloadWikiSpaceTests(unittest.TestCase):
             raise AssertionError(f"unexpected cli_json call: {arguments}")
 
         with tempfile.TemporaryDirectory() as temporary:
-            ctx = make_context(temporary)
+            ctx = make_context(temporary, sheet_format="csv")
             node = make_node(
                 "wikcnSheet000001",
                 "数据汇总",
@@ -650,7 +650,7 @@ class DownloadWikiSpaceTests(unittest.TestCase):
             raise AssertionError(f"unexpected cli_json call: {arguments}")
 
         with tempfile.TemporaryDirectory() as temporary:
-            ctx = make_context(temporary)
+            ctx = make_context(temporary, sheet_format="csv")
             node = make_node(
                 "wikcnSheet000002", "数据汇总", obj_type="sheet", obj_token="shtcn1"
             )
@@ -701,7 +701,7 @@ class DownloadWikiSpaceTests(unittest.TestCase):
             "data": {
                 "sheets": [
                     {"sheet_id": "SheetA", "sheet_name": "明细表", "is_hidden": False},
-                    {"sheet_id": "SheetB", "sheet_name": "上海", "is_hidden": False},
+                    {"sheet_id": "SheetB", "sheet_name": "总览", "is_hidden": False},
                 ]
             },
         }
@@ -715,7 +715,7 @@ class DownloadWikiSpaceTests(unittest.TestCase):
             raise AssertionError(f"unexpected cli_json call: {arguments}")
 
         with tempfile.TemporaryDirectory() as temporary:
-            ctx = make_context(temporary)
+            ctx = make_context(temporary, sheet_format="csv")
             node = make_node(
                 "wikcnSheet000003", "示例工作簿", obj_type="sheet", obj_token="shtcn2"
             )
@@ -729,14 +729,14 @@ class DownloadWikiSpaceTests(unittest.TestCase):
             }
 
         self.assertEqual(
-            names, ["示例工作簿__上海.csv", "示例工作簿__明细表.csv"]
+            names, ["示例工作簿__总览.csv", "示例工作簿__明细表.csv"]
         )
         # no unreadable sheet_id may leak into a file name
         self.assertNotIn("SheetA", " ".join(names))
-        self.assertEqual(contents["示例工作簿__上海.csv"], "SheetB\n")
+        self.assertEqual(contents["示例工作簿__总览.csv"], "SheetB\n")
         self.assertEqual(
             [record["sheet_name"] for record in entry["sheets"]],
-            ["明细表", "上海"],
+            ["明细表", "总览"],
         )
         self.assertEqual(entry["sheets"][0]["sheet_id"], "SheetA")
         self.assertEqual(entry["sheets"][0]["file"], entry["files"][0])
@@ -783,6 +783,22 @@ class DownloadWikiSpaceTests(unittest.TestCase):
         self.assertEqual(manifest["file_count"], manifest["disk_file_count"])
         self.assertGreaterEqual(manifest["total_size_bytes"], manifest["asset_size_bytes"])
         self.assertIn("图片等资源 1", index_text)
+
+    def test_space_manifest_marks_incomplete_walk_and_partial_sheet(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            ctx = make_context(temporary)
+            node = make_node("WikiFixture", "示例工作簿", obj_type="sheet")
+            assign_layout([node], ctx=ctx)
+            entry = base_entry(node, ctx)
+            entry.update(status="partial", csv_failed=True, local_file="one.csv",
+                         files=["one.csv", "two.csv"])
+            entries = {node.node_token: entry}
+            manifest = write_manifest(ctx, [node], entries, issues=[], limited=False)
+            self.assertFalse(manifest["complete"])
+            self.assertEqual(manifest["node_file_count"], 2)
+            entry.update(status="ok", csv_failed=False)
+            manifest = write_manifest(ctx, [node], entries, issues=["unreadable subtree"], limited=False)
+            self.assertFalse(manifest["complete"])
 
     def test_state_store_reports_missing_checkpoint(self) -> None:
         """`--resume` must be able to tell "no checkpoint" from "nothing to skip"."""

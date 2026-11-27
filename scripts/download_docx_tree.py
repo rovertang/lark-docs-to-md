@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export Lark/Feishu Docx and Wiki documents as offline Markdown."""
+"""Export Lark/Feishu documents and spreadsheets as Markdown, Excel or CSV."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from urllib.request import Request, urlopen
 
 
 DOCUMENT_URL_RE = re.compile(
-    r"https?://[^\s<>()\[\]{}\"']+/(?:docx|wiki)/[A-Za-z0-9_-]+"
+    r"https?://[^\s<>()\[\]{}\"']+/(?:docx|wiki|sheets)/[A-Za-z0-9_-]+"
     r"(?:\?[^\s<>()\[\]{}\"']*)?(?:#[^\s<>()\[\]{}\"']*)?",
     re.IGNORECASE,
 )
@@ -36,7 +36,7 @@ DOCX_URL_RE = re.compile(
     r"(?:\?[^\s<>()\[\]{}\"']*)?(?:#[^\s<>()\[\]{}\"']*)?",
     re.IGNORECASE,
 )
-SUPPORTED_DOCUMENT_TYPES = {"docx", "wiki"}
+SUPPORTED_DOCUMENT_TYPES = {"docx", "wiki", "sheets"}
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+")
 MARKDOWN_IMAGE_RE = re.compile(
     r"!\[(?:\\.|[^\]])*\]\((?P<url>https?://[^)\s]+)\)", re.IGNORECASE
@@ -139,7 +139,7 @@ def parse_document_url(raw_url: str) -> tuple[str, str, str]:
         document_type = segments[type_index].lower()
         token = segments[type_index + 1]
     except (StopIteration, IndexError) as exc:
-        raise ValueError("URL must contain /docx/<token> or /wiki/<token>") from exc
+        raise ValueError("URL must contain /docx/<token>, /wiki/<token> or /sheets/<token>") from exc
 
     if not TOKEN_RE.fullmatch(token):
         raise ValueError("document token contains unsupported characters")
@@ -153,11 +153,11 @@ def parse_document_url(raw_url: str) -> tuple[str, str, str]:
             "",
         )
     )
-    return document_type, token, canonical
+    return ("sheet" if document_type == "sheets" else document_type), token, canonical
 
 
 def normalize_document_url(raw_url: str) -> tuple[str, str]:
-    """Return (token, canonical URL) for a Docx or Wiki URL."""
+    """Return (token, canonical URL) for a Docx, Wiki or Sheets URL."""
     _, token, canonical = parse_document_url(raw_url)
     return token, canonical
 
@@ -171,7 +171,7 @@ def normalize_docx_url(raw_url: str) -> tuple[str, str]:
 
 
 def extract_document_urls(markdown: str) -> list[tuple[str, str, str]]:
-    """Extract Docx/Wiki URLs as (type, token, URL), deduplicated by identity."""
+    """Extract Docx/Wiki/Sheets URLs as (type, token, URL), deduplicated by identity."""
     found: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str]] = set()
     for match in DOCUMENT_URL_RE.finditer(markdown):
@@ -198,7 +198,7 @@ def extract_docx_urls(markdown: str) -> list[tuple[str, str]]:
 def extract_child_document_refs(
     markdown: str, parent_url: str
 ) -> list[tuple[str, str, str]]:
-    """Extract absolute Docx/Wiki URLs and supported citation blocks."""
+    """Extract absolute Docx/Wiki/Sheets URLs and supported citation blocks."""
     return extract_document_urls(normalize_document_citations(markdown, parent_url))
 
 
@@ -1024,6 +1024,8 @@ def _normalize_document_citations_in_line(line: str, parent_url: str) -> str:
             match.group("attrs") or match.group("self_attrs") or ""
         )
         file_type = attributes.get("file-type", "").lower()
+        if file_type == "sheet":
+            file_type = "sheets"
         if (
             attributes.get("type", "").lower() != "doc"
             or file_type not in SUPPORTED_DOCUMENT_TYPES
@@ -1167,6 +1169,8 @@ def download_tree(
     max_docs: int = 0,
     recursive: bool = False,
     group_assets: bool | None = None,
+    sheet_format: str = "xlsx",
+    no_sheet_images: bool = False,
 ) -> dict[str, Any]:
     root_kind, root_token, canonical_root = parse_document_url(root_url)
     output_dir = output_dir.expanduser().resolve() / root_token
@@ -1191,6 +1195,71 @@ def download_tree(
             break
         ref = queue.popleft()
         attempted += 1
+
+        sheet_token = ref.token if ref.kind == "sheet" else None
+        if ref.kind == "wiki":
+            # Keep the existing docx path available when node metadata cannot be read.
+            try:
+                process = run_lark_cli(
+                    ["wiki", "+node-get", "--node-token", ref.token, "--as", identity, "--format", "json"],
+                    lark_cli=lark_cli, timeout=timeout,
+                )
+                if process.returncode == 0:
+                    data = (_decode_json(process.stdout) or {}).get("data") or {}
+                    node = data.get("node") or data
+                    if node.get("obj_type") == "sheet":
+                        sheet_token = node.get("obj_token") or ref.token
+            except FetchError:
+                pass
+        if sheet_token:
+            from sheet_to_xlsx import SheetReader
+            from download_wiki_space import Context, WikiNode, export_sheet
+            from argparse import Namespace
+
+            try:
+                reader = SheetReader(lark_cli, identity, timeout, retries)
+                workbook = reader.workbook(token=sheet_token)
+                title = workbook.get("title") or sheet_token
+                filename = unique_filename(title, ref.token, filename_owners,
+                                           owner_id=f"sheet:{ref.token}")
+                ctx = Context(Namespace(
+                    space_id="", space_name="", node_token=None, lark_cli=lark_cli,
+                    identity=identity, retries=retries, timeout=timeout, workers=1,
+                    max_nodes=0, flat=False, resume=False, dry_run=False, attachments="original",
+                    types=None, doc_host=urlsplit(ref.url).netloc,
+                    sheet_format=sheet_format, no_sheet_images=no_sheet_images,
+                ), output_dir)
+                node = WikiNode(node_token=ref.token, obj_token=sheet_token,
+                                obj_type="sheet", title=title, has_child=False,
+                                parent_node_token=None, depth=ref.depth)
+                node.rel_file = Path(filename).with_suffix(".csv" if sheet_format == "csv" else ".xlsx")
+                result = export_sheet(node, ctx, workbook=workbook)
+                if result["status"] == "failed":
+                    raise FetchError(result["detail"])
+                result.setdefault("image_downloaded_count", 0)
+                result.setdefault("image_failures", [])
+                result.setdefault("warnings", [])
+                result.update(token=ref.token, type="sheet", url=ref.url,
+                              file=result["local_file"], depth=ref.depth,
+                              discovered_from=ref.discovered_from, empty=False,
+                              title_fallback=False, links=[],
+                              images=[],
+                              document_id=sheet_token)
+                documents.append(result)
+                for failure in result.get("image_failures", []):
+                    image_failures.append(dict(failure, document_token=ref.token, document_url=ref.url,
+                                               document_type="sheet"))
+                    print(f"[image-failed] {ref.url}: {failure['error']}", file=sys.stderr)
+                if result["status"] == "partial" and (result.get("csv_failed") or not result.get("image_failures")):
+                    failures.append(dict(token=ref.token, type="sheet", url=ref.url,
+                                         reason="sheet_export_failed", error=result["detail"]))
+                print(f"[downloaded] {ref.url} -> {output_dir / result['file']}")
+            except (FetchError, OSError, ValueError, KeyError, TypeError) as exc:
+                failures.append(dict(token=ref.token, type="sheet", url=ref.url,
+                                     reason="sheet_export_failed", error=str(exc),
+                                     depth=ref.depth, discovered_from=ref.discovered_from))
+                print(f"[failed] {ref.url}: {exc}", file=sys.stderr)
+            continue
 
         document, last_error = fetch_document_with_retries(
             ref,
@@ -1348,8 +1417,10 @@ def download_tree(
         "complete": not failures and not image_failures and not limited,
         "downloaded_count": len(documents),
         "failed_count": len(failures),
-        "image_downloaded_count": sum(len(item["images"]) for item in documents),
+        "image_downloaded_count": sum(item.get("image_downloaded_count", len(item["images"])) for item in documents),
         "image_failed_count": len(image_failures),
+        "sheet_count": sum(len(item.get("sheets", [])) for item in documents),
+        "sheet_image_count": sum(item.get("image_downloaded_count", 0) for item in documents),
         "empty_count": len(empty_documents),
         "title_fallback_count": len(title_fallbacks),
         "title_failed_count": len(title_fallbacks),  # backward-compatible alias
@@ -1385,7 +1456,7 @@ def positive_float(value: str) -> float:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Download Feishu/Lark Docx and Wiki documents as Markdown.",
+        description="Export Feishu/Lark documents and spreadsheets as Markdown, Excel or CSV.",
         epilog=(
             "examples:\n"
             "  python download_docx_tree.py URL\n"
@@ -1398,7 +1469,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "root_url",
         nargs="?",
-        help="root Feishu/Lark /docx/ or /wiki/ URL",
+        help="root Feishu/Lark /docx/, /wiki/ or /sheets/ URL",
     )
     parser.add_argument(
         "--url",
@@ -1418,6 +1489,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "-i", "--identity", choices=("user", "bot"), default="user"
     )
+    parser.add_argument("--sheet-format", choices=("xlsx", "csv", "both"), default="xlsx")
+    parser.add_argument("--no-sheet-images", action="store_true")
     parser.add_argument("--retries", type=non_negative_int, default=2)
     parser.add_argument("--timeout", type=positive_float, default=120)
     parser.add_argument(
@@ -1430,7 +1503,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "-r",
         "--recursive",
         action="store_true",
-        help="download linked Docx/Wiki documents recursively",
+        help="download linked Docx/Wiki/Sheets documents recursively",
     )
     parser.add_argument(
         "--lark-cli", default=os.environ.get("LARK_CLI", "lark-cli")
@@ -1439,7 +1512,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.root_url and args.url_flag:
         parser.error("provide the URL either positionally or with --url, not both")
     if not args.root_url and not args.url_flag:
-        parser.error("a root Feishu/Lark /docx/ or /wiki/ URL is required")
+        parser.error("a root Feishu/Lark /docx/, /wiki/ or /sheets/ URL is required")
     args.url = args.root_url or args.url_flag
     del args.root_url
     del args.url_flag
@@ -1458,6 +1531,8 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
             max_docs=args.max_docs,
             recursive=args.recursive,
+            sheet_format=args.sheet_format,
+            no_sheet_images=args.no_sheet_images,
         )
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -1472,10 +1547,13 @@ def main(argv: list[str] | None = None) -> int:
         f"title_fallback={manifest['title_fallback_count']} "
         f"empty={manifest['empty_count']} "
         f"recursive={manifest['recursive']} "
-        f"limited={manifest['limited']}"
+        f"limited={manifest['limited']} "
+        f"sheets={manifest['sheet_count']} sheet_images={manifest['sheet_image_count']}"
     )
     return 0 if manifest["complete"] else 1
 
 
 if __name__ == "__main__":
+    # Export helpers import this module; share the same exception and utility types.
+    sys.modules["download_docx_tree"] = sys.modules[__name__]
     raise SystemExit(main())

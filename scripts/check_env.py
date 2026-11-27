@@ -39,7 +39,7 @@ from typing import Any
 MIN_PYTHON = (3, 10)
 DEFAULT_LARK_CLI = os.environ.get("LARK_CLI", "lark-cli")
 # `docs` covers docx export, `wiki` the node tree of a knowledge base, `drive` the
-# attachment download/preview APIs and `sheets` the CSV export.
+# attachment download/preview APIs and `sheets` spreadsheet export.
 DEFAULT_DOMAIN = "docs,wiki,drive,sheets"
 VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
 LOGIN_EXPIRES_HINT = (
@@ -159,7 +159,10 @@ def check_auth(path: str, identity: str, runner: Runner) -> dict[str, Any]:
     identities = envelope.get("identities") if isinstance(envelope.get("identities"), dict) else {}
     entry = identities.get(identity) if isinstance(identities.get(identity), dict) else {}
     available = bool(entry.get("available"))
-    status = str(entry.get("status", "unknown"))
+    error = envelope.get("error") if isinstance(envelope.get("error"), dict) else {}
+    status = str(entry.get("status") or error.get("subtype") or "unknown")
+    fix = ("lark-cli config init --new" if status == "not_configured"
+           else "python scripts/check_env.py --login --domain docs,wiki,drive,sheets")
     if available:
         detail = (
             f"{identity} identity ready"
@@ -182,7 +185,7 @@ def check_auth(path: str, identity: str, runner: Runner) -> dict[str, Any]:
         "note": entry.get("hint") or envelope.get("note"),
         "fix": None
         if available
-        else "python scripts/check_env.py --login  # authorize as a Feishu user",
+        else fix,
     }
 
 
@@ -312,20 +315,24 @@ def build_report(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         }
     checks.append(auth_check)
 
-    checks.append(check_output_dir(args.output_dir))
+    output_check = check_output_dir(args.output_dir)
+    checks.append(output_check)
+    output_ok = output_check["status"] != FAIL
 
-    ready = python_ok and cli_ok and bool(auth_check.get("available"))
+    ready = python_ok and cli_ok and output_ok and bool(auth_check.get("available"))
     next_steps: list[str] = []
     if not python_ok:
         next_steps.append(checks[0]["fix"])
     if not cli_ok:
         next_steps.append(cli_check["fix"])
     elif not auth_check.get("available"):
-        next_steps.append("python scripts/check_env.py --login")
+        next_steps.append(auth_check["fix"])
+    if not output_ok:
+        next_steps.append(output_check["fix"])
     if not ready and not next_steps:
         next_steps.append("Review the failing checks above.")
 
-    exit_code = 0 if ready else (2 if (not python_ok or not cli_ok) else 1)
+    exit_code = 0 if ready else (2 if (not python_ok or not cli_ok or not output_ok) else 1)
     report = {
         "version": read_version(),
         "ok": ready,

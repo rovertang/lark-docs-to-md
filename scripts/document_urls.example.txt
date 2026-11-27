@@ -1,0 +1,4 @@
+# Copy this file to document_urls.txt and add URLs you are allowed to read.
+# https://example.feishu.cn/docx/DocxToken
+# https://example.feishu.cn/wiki/WikiToken
+# https://example.feishu.cn/sheets/SheetToken

@@ -16,7 +16,7 @@ Node handling
 -------------
     docx            Markdown + local images, via download_tree()
     doc (legacy)    plain text via /open-apis/doc/v2/<token>/raw_content
-    sheet           one CSV per visible sub-sheet (data.annotated_csv)
+    sheet           one Excel workbook by default, optional CSV per visible sub-sheet
     file            the attachment itself; original first, preview PDF as fallback
     other types     recorded as `unsupported` in _failures.md, never silently skipped
 
@@ -28,16 +28,16 @@ Output layout (mirrors the wiki hierarchy)::
     ├── _manifest.json     machine-readable, one entry per node
     ├── _manifest.csv      UTF-8 with BOM, opens cleanly in Excel
     ├── state.json         resume checkpoints (only with --resume)
-    ├── 示例文档/
+    ├── 示例分类/
     │   ├── _分类页.md          the container node's own content
     │   ├── 附件样例.docx
     │   ├── 示例文档.md
-    │   ├── assets/示例文档/image-001.png
+    │   ├── assets/DocumentToken/image-001.png
     │   └── 子分类/
     └── 另一个文档.md
 
-Exit codes: 0 when no node failed, 1 when at least one node failed or --max-nodes
-stopped the run early, 2 for invalid arguments.
+Exit codes: 0 complete, 1 incomplete (node, image, CSV or traversal failure, or
+early stop), 2 invalid arguments or no walkable nodes.
 """
 
 from __future__ import annotations
@@ -72,7 +72,9 @@ from download_docx_tree import (
     run_lark_cli,
 )
 
-VERSION = "1.2.0"
+from check_env import read_version
+
+VERSION = read_version()
 
 CONTENT_TYPES = {"docx", "doc"}
 SHEET_TYPES = {"sheet"}
@@ -168,7 +170,8 @@ def archive_stats(ctx: "Context", entries: Mapping[str, dict[str, Any]]) -> dict
     than it really is. This exporter's own bookkeeping files (`_INDEX.md`,
     `_manifest.*`, `state.json`) are excluded so the totals stay deterministic.
     """
-    node_files = sum(1 for entry in entries.values() if entry.get("local_file"))
+    node_files = sum(len(entry.get("files") or [entry["local_file"]])
+                     for entry in entries.values() if entry.get("local_file"))
     node_size = sum(int(entry.get("size_bytes") or 0) for entry in entries.values())
     asset_files = sum(int(entry.get("asset_count") or 0) for entry in entries.values())
     asset_size = sum(int(entry.get("asset_size_bytes") or 0) for entry in entries.values())
@@ -292,6 +295,8 @@ class Context:
         self.resume: bool = args.resume
         self.dry_run: bool = args.dry_run
         self.attachments: str = args.attachments
+        self.sheet_format = args.sheet_format
+        self.no_sheet_images = args.no_sheet_images
         self.types: set[str] = set(args.types) if args.types else set(ALL_TYPES)
         self.doc_host: str = args.doc_host
         self._lock = threading.Lock()
@@ -445,11 +450,11 @@ def walk_space(ctx: Context) -> tuple[list[WikiNode], list[str]]:
 # --------------------------------------------------------------------------
 # Layout: mirror the tree, with stable, collision-free names
 # --------------------------------------------------------------------------
-def content_extension(node: WikiNode) -> str:
+def content_extension(node: WikiNode, sheet_format: str = "xlsx") -> str:
     if node.obj_type in CONTENT_TYPES:
         return ".md"
     if node.obj_type in SHEET_TYPES:
-        return ".csv"
+        return ".csv" if sheet_format == "csv" else ".xlsx"
     # Attachments already carry their extension inside the title, so adding
     # `Path(title).suffix` here would produce `report.pdf.pdf`.
     return ""
@@ -480,12 +485,12 @@ def assign_layout(nodes: list[WikiNode], *, ctx: Context) -> None:
             node.display_name = stem
             node.child_dir = parent_dir / stem
             if node.obj_type in CONTENT_TYPES | SHEET_TYPES:
-                node.rel_file = node.child_dir / f"_分类页{content_extension(node)}"
+                node.rel_file = node.child_dir / f"_分类页{content_extension(node, ctx.sheet_format)}"
         else:
             node.display_name = unique(parent_dir, stem, node.node_token)
             node.child_dir = parent_dir
             if node.obj_type in CONTENT_TYPES | SHEET_TYPES | FILE_TYPES:
-                node.rel_file = parent_dir / f"{node.display_name}{content_extension(node)}"
+                node.rel_file = parent_dir / f"{node.display_name}{content_extension(node, ctx.sheet_format)}"
 
 
 def node_path_parts(node: WikiNode) -> list[str]:
@@ -611,6 +616,8 @@ def export_docx(node: WikiNode, ctx: Context) -> dict[str, Any]:
             details.append("文件名取自节点元数据（正文无 <title>）")
         image_failed = int(manifest.get("image_failed_count", 0))
         if image_failed:
+            entry["status"] = "partial"
+            entry["image_failures"] = manifest.get("image_failures") or []
             details.append(f"图片失败 {image_failed}")
         entry["detail"] = "；".join(details)
     finally:
@@ -687,7 +694,7 @@ def _sheet_csv(node: WikiNode, sheet_id: str, ctx: Context) -> tuple[str | None,
     return text, None
 
 
-def export_sheet(node: WikiNode, ctx: Context) -> dict[str, Any]:
+def export_sheet_csv(node: WikiNode, ctx: Context, *, workbook=None) -> dict[str, Any]:
     entry = base_entry(node, ctx)
     entry["method"] = "sheets-csv"
     final = _final_path(node, ctx)
@@ -696,24 +703,27 @@ def export_sheet(node: WikiNode, ctx: Context) -> dict[str, Any]:
         entry["detail"] = "节点类型不支持导出"
         return entry
 
-    envelope, error = cli_json(
-        [
-            "sheets",
-            "+workbook-info",
-            "--spreadsheet-token",
-            node.obj_token,
-            "--as",
-            ctx.identity,
-            "--format",
-            "json",
-        ],
-        ctx=ctx,
-    )
-    if envelope is None:
-        entry["status"] = "failed"
-        entry["detail"] = f"读取工作簿信息失败：{error}"
-        return entry
-    data = envelope.get("data") if isinstance(envelope.get("data"), dict) else {}
+    if workbook is not None:
+        data = workbook
+    else:
+        envelope, error = cli_json(
+            [
+                "sheets",
+                "+workbook-info",
+                "--spreadsheet-token",
+                node.obj_token,
+                "--as",
+                ctx.identity,
+                "--format",
+                "json",
+            ],
+            ctx=ctx,
+        )
+        if envelope is None:
+            entry["status"] = "failed"
+            entry["detail"] = f"读取工作簿信息失败：{error}"
+            return entry
+        data = envelope.get("data") if isinstance(envelope.get("data"), dict) else {}
     sheets = _first_dict_list(
         data, require_any=("sheet_id", "sheetId", "sheet_name", "title")
     )
@@ -752,7 +762,7 @@ def export_sheet(node: WikiNode, ctx: Context) -> dict[str, Any]:
             failures.append(f"{sheet_title}：{error}")
             continue
         if len(visible) == 1:
-            destination = final
+            destination = final.with_suffix(".csv")
         else:
             stem = safe_stem(sheet_title, fallback=f"sheet{index}")
             candidate_name = f"{final.stem}__{stem}.csv"
@@ -770,7 +780,7 @@ def export_sheet(node: WikiNode, ctx: Context) -> dict[str, Any]:
         written.append(relative)
         total_size += destination.stat().st_size
         sheet_records.append(
-            {"sheet_id": sheet_id, "sheet_name": sheet_title, "file": relative}
+            {"sheet_id": sheet_id, "sheet_name": sheet_title, "file": relative, "hidden": False}
         )
 
     if not written:
@@ -791,6 +801,52 @@ def export_sheet(node: WikiNode, ctx: Context) -> dict[str, Any]:
     if failures:
         detail += "；失败：" + "；".join(failures)
     entry["detail"] = detail
+    entry["csv_failed"] = bool(failures)
+    return entry
+
+
+def export_sheet(node: WikiNode, ctx: Context, *, workbook=None) -> dict[str, Any]:
+    if ctx.sheet_format == "csv":
+        return export_sheet_csv(node, ctx, workbook=workbook)
+    from sheet_to_xlsx import export_sheet_to_xlsx
+
+    entry = base_entry(node, ctx)
+    final = _final_path(node, ctx)
+    if final is None:
+        return dict(entry, status="unsupported", detail="节点类型不支持导出")
+    try:
+        result = export_sheet_to_xlsx(
+            ctx.node_url(node), ctx.output_dir, token=node.obj_token,
+            destination=final.with_suffix(".xlsx"), lark_cli=ctx.lark_cli,
+            identity=ctx.identity, timeout=ctx.timeout, retries=ctx.retries,
+            include_images=not ctx.no_sheet_images, workbook=workbook,
+        )
+    except (FetchError, OSError, ValueError, KeyError, TypeError) as exc:
+        return dict(entry, status="failed", detail=str(exc), method="sheets-xlsx")
+    entry.update(result)
+    entry["title"] = node.title
+    entry.update(method="sheets-xlsx", local_file=result["file"],
+                 workbook=result["file"], files=[result["file"]],
+                 size_bytes=final.with_suffix(".xlsx").stat().st_size,
+                 images=result["image_downloaded_count"],
+                 status="partial" if result["image_failures"] else "ok",
+                 detail=f"子表 {len(result['sheets'])}")
+    if result["image_failures"]:
+        entry["detail"] += f"；图片失败 {len(result['image_failures'])}"
+    if ctx.sheet_format == "both":
+        csv_entry = export_sheet_csv(node, ctx, workbook=workbook)
+        entry["format"] = "both"
+        entry["method"] = "sheets-xlsx+csv"
+        entry["files"].extend(csv_entry.get("files", []))
+        entry["size_bytes"] += csv_entry["size_bytes"]
+        csv_paths = {r["sheet_id"]: r["file"] for r in csv_entry.get("sheets", [])}
+        for record in entry["sheets"]:
+            if record["sheet_id"] in csv_paths:
+                record["file"] = csv_paths[record["sheet_id"]]
+        if csv_entry["status"] != "ok":
+            entry["status"] = "partial"
+            entry["detail"] += "；CSV：" + csv_entry["detail"]
+            entry["csv_failed"] = True
     return entry
 
 
@@ -1001,17 +1057,26 @@ class StateStore:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 data = {}
-            if data.get("signature") == signature:
+            old_signature = data.get("signature") or {}
+            sheet_keys = {"sheet_format", "no_sheet_images"}
+            if {k: v for k, v in old_signature.items() if k not in sheet_keys} == {
+                k: v for k, v in signature.items() if k not in sheet_keys
+            }:
+                same_sheet_options = (
+                    old_signature.get("sheet_format", "csv") == signature.get("sheet_format", "csv")
+                    and old_signature.get("no_sheet_images", False) == signature.get("no_sheet_images", False)
+                )
                 self.loaded = True
                 self.entries = {
                     str(key): value
                     for key, value in (data.get("nodes") or {}).items()
-                    if isinstance(value, dict)
+                    if isinstance(value, dict) and (same_sheet_options or value.get("obj_type") != "sheet")
                 }
                 self.completed = {
                     key
                     for key, value in self.entries.items()
                     if value.get("status") in {"ok", "empty", "unsupported", "skipped"}
+                    and not value.get("image_failures") and not value.get("csv_failed")
                 }
 
     def record(self, entry: dict[str, Any]) -> None:
@@ -1105,6 +1170,13 @@ def write_index(ctx: Context, nodes: list[WikiNode], entries: dict[str, dict[str
             lines.append(f"{indent}  - {detail} · {_link('飞书原文', str(entry.get('url')))}")
         elif status in {"partial", "empty"}:
             lines.append(f"{indent}  - {detail}")
+        if node.obj_type in SHEET_TYPES and local and entry.get("format") != "csv":
+            sheet_names = "、".join(r["workbook_sheet"] + ("（隐藏）" if r["hidden"] else "")
+                                   for r in entry.get("sheets", []))
+            lines.append(f"{indent}  - {entry['format']} · {sheet_names}")
+            for path in entry.get("files", []):
+                if path != local:
+                    lines.append(f"{indent}  - {_link(Path(path).name, path)}")
     atomic_write_text(ctx.output_dir / "_INDEX.md", "\n".join(lines) + "\n")
 
 
@@ -1158,7 +1230,10 @@ def write_manifest(
         "flat": ctx.flat,
         "attachments": ctx.attachments,
         "identity": ctx.identity,
-        "complete": counts.get("failed", 0) == 0 and not limited,
+        "sheet_format": ctx.sheet_format,
+        "no_sheet_images": ctx.no_sheet_images,
+        "complete": counts.get("failed", 0) == 0 and not limited and not issues
+        and not any(e.get("image_failures") or e.get("csv_failed") for e in ordered),
         "total_nodes": len(nodes),
         # Disk truth first: `file_count`/`total_size_bytes` count everything that is
         # actually on disk (images included), while the node/asset split below keeps
@@ -1205,7 +1280,8 @@ def write_manifest(
     )
     for entry in ordered:
         sheet_names = "、".join(
-            str(record.get("sheet_name") or "")
+            str(record.get("workbook_sheet") or record.get("sheet_name") or "")
+            + ("（隐藏）" if record.get("hidden") else "")
             for record in (entry.get("sheets") or [])
             if isinstance(record, dict)
         )
@@ -1243,7 +1319,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "examples:\n"
-            "  python3 scripts/download_wiki_space.py --space-id 7000000000000000001 -o ./downloads\n"
+            "  python3 scripts/download_wiki_space.py --space-id <SPACE_ID> -o ./downloads\n"
             "  python3 scripts/download_wiki_space.py --space-id <id> --node-token <wikcn...> -o ./downloads\n"
             "  python3 scripts/download_wiki_space.py --space-id <id> --resume --workers 4 -o ./downloads\n"
             "  python3 scripts/download_wiki_space.py --space-id <id> --dry-run --max-nodes 20\n"
@@ -1277,6 +1353,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="original",
         help="file nodes: original = download, fall back to a preview; preview = only preview; skip = do not download",
     )
+    parser.add_argument("--sheet-format", choices=("xlsx", "csv", "both"), default="xlsx")
+    parser.add_argument("--no-sheet-images", action="store_true")
     parser.add_argument("--workers", type=non_negative_int, default=4, help="parallel node workers; default 4")
     parser.add_argument(
         "--max-nodes", type=non_negative_int, default=0, help="safety cap on walked nodes; 0 = unlimited"
@@ -1342,6 +1420,8 @@ def run(args: argparse.Namespace) -> int:
         "flat": ctx.flat,
         "attachments": ctx.attachments,
         "types": sorted(ctx.types),
+        "sheet_format": ctx.sheet_format,
+        "no_sheet_images": ctx.no_sheet_images,
     }
     state = StateStore(space_dir / "state.json", enabled=ctx.resume, signature=signature)
     if ctx.resume:
@@ -1406,6 +1486,8 @@ def run(args: argparse.Namespace) -> int:
         f" (nodes={human_size(manifest['node_size_bytes'])}"
         f" assets={human_size(manifest['asset_size_bytes'])})"
         f" complete={manifest['complete']} resume={ctx.resume}"
+        + f" sheets={sum(len(e.get('sheets', [])) for e in entries.values())}"
+        + f" sheet_images={sum(e.get('image_downloaded_count', 0) for e in entries.values())}"
     )
     return 0 if manifest["complete"] else 1
 

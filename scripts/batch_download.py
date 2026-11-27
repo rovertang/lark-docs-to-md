@@ -77,7 +77,7 @@ def load_url_list(path: Path) -> UrlList:
 
 
 def build_download_command(entry: UrlEntry, args: argparse.Namespace) -> list[str]:
-    return [
+    command = [
         sys.executable,
         str(DOWNLOAD_SCRIPT),
         entry.url,
@@ -91,13 +91,18 @@ def build_download_command(entry: UrlEntry, args: argparse.Namespace) -> list[st
         str(args.timeout),
         "--lark-cli",
         args.lark_cli,
+        "--sheet-format",
+        args.sheet_format,
     ]
+    if args.no_sheet_images:
+        command.append("--no-sheet-images")
+    return command
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Download Docx/Wiki URLs from a text file without following linked documents."
+            "Download Docx/Wiki/Sheets URLs from a text file without following linked documents."
         ),
         epilog=(
             "examples:\n"
@@ -111,7 +116,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--urls-file",
         type=Path,
         default=DEFAULT_URLS_FILE,
-        help="URL list file; defaults to document_urls.txt beside this script",
+        help="URL list file; defaults to document_urls.txt beside this script (copy document_urls.example.txt first)",
     )
     parser.add_argument(
         "-o",
@@ -123,6 +128,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "-i", "--identity", choices=("user", "bot"), default="user"
     )
+    parser.add_argument("--sheet-format", choices=("xlsx", "csv", "both"), default="xlsx")
+    parser.add_argument("--no-sheet-images", action="store_true")
     parser.add_argument("--retries", type=non_negative_int, default=2)
     parser.add_argument("--timeout", type=positive_float, default=120)
     parser.add_argument(
@@ -140,6 +147,8 @@ def main(argv: list[str] | None = None) -> int:
         url_list = load_url_list(urls_file)
     except OSError as exc:
         print(f"error: unable to read URL list {urls_file}: {exc}", file=sys.stderr)
+        if urls_file == DEFAULT_URLS_FILE:
+            print("Copy scripts/document_urls.example.txt to scripts/document_urls.txt and add your URLs.", file=sys.stderr)
         return 2
 
     for line_number, error in url_list.invalid:

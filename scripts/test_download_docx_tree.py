@@ -12,6 +12,7 @@ was invisible to the test suite.
 import json
 import tempfile
 import unittest
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -38,6 +39,13 @@ def document(content: str, name: str = "X") -> dict[str, object]:
 
 
 class DownloadDocxTreeTests(unittest.TestCase):
+    def setUp(self):
+        # Tests use synthetic API responses and never contact the logged-in account.
+        offline = patch("download_docx_tree.run_lark_cli", return_value=subprocess.CompletedProcess(
+            [], 1, "", '{"error":{"type":"config","message":"fixture offline"}}'))
+        offline.start()
+        self.addCleanup(offline.stop)
+
     def test_parses_docx_and_wiki_urls(self) -> None:
         self.assertEqual(
             parse_document_url("https://tenant.feishu.cn/docx/DocxToken?from=link#part"),

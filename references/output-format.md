@@ -65,8 +65,7 @@ The Feishu XML/markdown export is cleaned up so the result reads well offline:
   and inline code are left untouched.
 - Remote image URLs are rewritten to relative local paths under `assets/`.
 
-`download_docx_tree.py` supports only `docx` and `wiki` URLs; legacy docs,
-sheets, Base, attachments, and whiteboards are ignored. The whole-space export
+`download_docx_tree.py` supports `docx`, `wiki` and `sheets` URLs. Direct Sheets links and wiki sheet nodes produce Excel or CSV. Legacy docs and attachments are supported in whole-space export. Base and whiteboards are recorded as unsupported there. The whole-space export
 (`download_wiki_space.py`) is the script that does handle those other wiki node
 types - see "Wiki space export output" below.
 
@@ -97,7 +96,7 @@ Typical failure reasons: `permission_denied`, `html_response`, `http_error`,
 | `title_failed_count` | Backward-compatible alias of `title_fallback_count` |
 | `empty_count` | Documents whose exported body was blank |
 | `limited`, `pending_count` | Whether `--max-docs` stopped the run and how many URLs stayed queued |
-| `documents[]` | Per document: `token`, `type`, `url`, `title`, `file`, `status` (`"ok"` or `"empty"`), `empty` (bool), `title_fallback` (bool), `depth`, `discovered_from`, `document_id`, `revision_id`, `links`, `images` |
+| `documents[]` | Per document: `token`, `type`, `url`, `title`, `file`, `status` (`"ok"`, `"empty"` or `"partial"`), `empty` (bool), `title_fallback` (bool), `depth`, `discovered_from`, `document_id`, `revision_id`, `links`, `images` |
 | `failures[]` | Failed documents with `url`, `depth`, `discovered_from`, `error` |
 | `image_failures[]` | Failed images with `reason`, `error`, and owning document |
 | `title_fallbacks[]` | Documents that used a fallback name, with `token`, `type`, `url`, `depth`, `discovered_from`, `error`, `source` (`"wiki-node-get"` when the wiki node metadata supplied the title, `"drive-inspect"` when `drive +inspect` did, `"token"` when it fell all the way back) |
@@ -110,7 +109,7 @@ failures: they are also printed to stderr as `[title-fallback]` / `[empty]`.
 The summary line on stdout is:
 
 ```text
-summary: output=<dir> downloaded=N failed=N images=N image_failed=N title_fallback=N empty=N recursive=False limited=False
+summary: output=<dir> downloaded=N failed=N images=N image_failed=N title_fallback=N empty=N recursive=False limited=False sheets=N sheet_images=N
 ```
 
 ## Exit codes
@@ -137,11 +136,11 @@ document. Everything lands in `<output-dir>/<space name>/`:
 ├── _manifest.json     machine-readable, one entry per node
 ├── _manifest.csv      UTF-8 with BOM, opens cleanly in Excel
 ├── state.json         resume checkpoints; only written with --resume
-├── 示例文档/
+├── 示例分类/
 │   ├── _分类页.md                the container node's own content
 │   ├── 附件样例.docx
 │   ├── 示例文档.md
-│   ├── assets/示例文档/image-001.png
+│   ├── assets/DocumentToken/image-001.png
 │   └── 子分类/
 └── 另一个文档.md
 ```
@@ -174,7 +173,7 @@ Per node type:
 | --- | --- | --- |
 | `docx` | `docs-fetch-markdown` | Markdown plus local images, reusing `download_tree()` with `group_assets=True` |
 | `doc` (legacy) | `legacy-raw-content` | Plain text from `GET /open-apis/doc/v2/<obj_token>/raw_content`, written as `<name>.md` with an explicit warning block that all formatting is lost |
-| `sheet` | `sheets-csv` | One CSV per visible sub-sheet from `data.annotated_csv`; hidden sub-sheets are skipped. One sub-sheet is `<name>.csv`; several are `<name>__<sheet name>.csv`, where the sheet name comes from the real `sheet_name` field of `sheets +workbook-info` (`title` does not exist in that payload), and the `sheet_id -> sheet_name -> file` mapping is kept in `nodes[].sheets` |
+| `sheet` | `sheets-xlsx` (default), `sheets-csv`, `sheets-xlsx+csv` | One workbook with all sub-sheets and embedded media by default. CSV mode preserves the v1.2.1 per-visible-sheet naming and annotated CSV content. |
 | `file` | `drive-download`, `preview-source_file`, `preview-<type>` | The attachment; original first, preview fallback |
 | anything else | `none` | Recorded as `unsupported` in `_failures.md`, never silently skipped |
 
@@ -194,11 +193,11 @@ the working directory set to the target folder and passes `./<name>`.
 
 | Field | Meaning |
 | --- | --- |
-| `version` | Exporter version, `1.2.1` |
+| `version` | Exporter version from `VERSION` |
 | `space_id`, `space_name`, `root_node_token` | What was exported |
 | `output_dir`, `generated_at` | Where and when |
 | `flat`, `attachments`, `identity` | The effective options |
-| `complete` | True when no node failed and the walk was not truncated |
+| `complete` | True when there are no failed nodes, images, CSV sub-sheets or walk issues, and the walk was not truncated |
 | `total_nodes` | Number of walked nodes |
 | `file_count`, `total_size_bytes` | **Archive totals measured on disk**: node products + images + attachments. The exporter's own bookkeeping (`_INDEX.md`, `_failures.md`, `_manifest.*`, `state.json`) is excluded so the numbers do not depend on when they were measured |
 | `disk_file_count`, `disk_size_bytes` | Same values as `file_count` / `total_size_bytes`, spelled out explicitly |
@@ -211,15 +210,57 @@ the working directory set to the target folder and passes `./<name>`.
 
 Every `nodes[]` entry has `node_token`, `obj_token`, `obj_type`, `title`,
 `path` (array of directory names), `depth`, `is_container`, `status`, `method`,
-`format` (`markdown` / `text` / `csv` / the attachment suffix / the preview type),
+`format` (`markdown` / `text` / `xlsx` / `csv` / `both` / the attachment suffix / the preview type),
 `local_file`, `size_bytes`, `asset_count`, `asset_size_bytes`, `images`, `detail`,
 `url`. A previewed attachment adds `fallback` and `preview_type`; a multi-sheet
-workbook adds `files` (every written CSV path, with `local_file` pointing at the
-first) and `sheets` (`[{sheet_id, sheet_name, file}]`).
+workbook adds `files` (all generated paths), `workbook` (Excel path when present) and
+`sheets` (see below). `local_file` points at the Excel workbook or first CSV.
 
 `_manifest.csv` carries the same data with one row per node, including the
 `format`, `asset_count`, `asset_size_bytes` and `sheets` columns.
 
-Exit codes: `0` when no node failed, `1` when at least one node failed or
+Exit codes: `0` when complete (attachment preview fallback is allowed), `1` when a node, image, CSV sub-sheet or walk failed or
 `--max-nodes` stopped the walk early, `2` for invalid arguments or when nothing
 walkable was found.
+
+
+## Spreadsheet workbooks
+
+```text
+<output-dir>/<root-token>/
+├── <spreadsheet title>.xlsx
+└── _download-manifest.json
+```
+
+`--sheet-format both` also writes the visible-sheet CSV files. CSV-only mode
+uses the v1.2.1 naming rules and `data.annotated_csv` content.
+Excel files contain the images inside the workbook. The manifest's spreadsheet
+entry has `type: "sheet"`, `format: "xlsx"|"csv"|"both"`, `file`, `files`,
+`workbook` (when Excel is present), `image_downloaded_count`,
+`image_failures[]`, `warnings[]` and `sheets[]`.
+Each Excel sheet record contains `sheet_id`, `sheet_name` (source name),
+`workbook_sheet` (Excel name), `hidden`, `rows`, `cols`, `cells`, `merges`
+and optional `file` (CSV path). CSV-only entries list visible sheets with
+`hidden: false`. The top-level single-document manifest also records
+`sheet_count` and `sheet_image_count`. The stdout summary includes
+`sheets=N sheet_images=N`. The wiki space index links to the workbook, and
+its CSV manifest lists workbook sheet names and hidden status.
+
+Excel requires legal, unique sheet names of at most 31 characters. An
+all-hidden workbook exposes its first sheet. Text control characters are
+removed. Multiple rich-text links are flattened to text. Formula caches are
+retained. Images are previews; default-height image rows may be enlarged to
+60px. Simple list dropdowns are reconstructed, complex ones may be omitted.
+Charts, filters, conditional formatting, pivots and grouping are omitted.
+Failures downloading images are recorded in `image_failures[]` and make the
+Excel export incomplete.
+
+Re-read the source independently and compare cell values, merges, freeze panes,
+visibility and dimensions with the local workbook:
+
+```bash
+python3 scripts/verify_xlsx_vs_feishu.py --url "<URL>" --xlsx "<file.xlsx>"
+```
+
+The verifier writes `verify-report.json` beside the workbook, including
+checked, mismatch, missing, unexpected and structural problem counts.

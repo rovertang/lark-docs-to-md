@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-file web service for downloading Feishu/Lark documents as Markdown.
+"""Local web service for downloading Feishu/Lark documents and spreadsheets.
 
 Start it and open the printed URL in a browser:
 
@@ -11,7 +11,7 @@ The server is intentionally implemented with the Python standard library only
 (no pip install, no Node build step).  It reuses the command-line scripts in
 ``scripts/`` as the single source of truth:
 
-* every download is executed through ``scripts/download_docx_tree.py``;
+* downloads use the document or wiki-space CLI entry point;
 * URL parsing, filename sanitising and manifest reading are imported from
   ``scripts/download_docx_tree.py`` instead of being re-implemented;
 * the environment/login panel reuses ``scripts/check_env.py``.
@@ -196,6 +196,9 @@ def build_command(
         "--lark-cli",
         lark_cli,
     ]
+    command.extend(["--sheet-format", options.get("sheet_format", "xlsx")])
+    if options.get("no_sheet_images"):
+        command.append("--no-sheet-images")
     if options.get("recursive"):
         command.append("--recursive")
         max_docs = int(options.get("max_docs") or 0)
@@ -232,6 +235,9 @@ def build_space_command(
         "--lark-cli",
         lark_cli,
     ]
+    command.extend(["--sheet-format", options.get("sheet_format", "xlsx")])
+    if options.get("no_sheet_images"):
+        command.append("--no-sheet-images")
     if options.get("space_node_token"):
         command.extend(["--node-token", str(options["space_node_token"])])
     if options.get("space_types"):
@@ -317,7 +323,7 @@ def finalize_item(item: JobItem, exit_code: int, manifest: dict[str, Any] | None
         item.message = "download failed"
 
 
-def _find_space_manifest(output_root: Path) -> tuple[dict[str, Any] | None, Path | None]:
+def _find_space_manifest(output_root: Path, space_id: str, started_at: str | None = None) -> tuple[dict[str, Any] | None, Path | None]:
     """Locate the `_manifest.json` written by download_wiki_space.py."""
     candidates = sorted(
         output_root.glob("*/_manifest.json"),
@@ -329,15 +335,18 @@ def _find_space_manifest(output_root: Path) -> tuple[dict[str, Any] | None, Path
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        if isinstance(data, dict) and data.get("space_id"):
-            return data, path.parent
+        if not isinstance(data, dict) or str(data.get("space_id")) != space_id:
+            continue
+        if started_at and path.stat().st_mtime < datetime.fromisoformat(started_at).timestamp():
+            continue
+        return data, path.parent
     return None, None
 
 
 def finalize_space_item(item: JobItem, exit_code: int, output_root: Path) -> None:
     """A whole-space export reports totals through its own manifest."""
     item.exit_code = exit_code
-    manifest, space_dir = _find_space_manifest(output_root)
+    manifest, space_dir = _find_space_manifest(output_root, item.token, item.started_at)
     if manifest is None:
         item.status = "failed" if exit_code != 0 else "ok"
         item.message = "空间导出未生成 _manifest.json" if exit_code != 0 else "complete"
@@ -347,7 +356,7 @@ def finalize_space_item(item: JobItem, exit_code: int, output_root: Path) -> Non
     item.failed = int(counts.get("failed", 0))
     item.empty = int(counts.get("empty", 0))
     # `assets/` holds the images downloaded for docx nodes
-    item.images = int(manifest.get("asset_count", 0))
+    item.images = sum(int(node.get("images") or 0) for node in manifest.get("nodes", []))
     item.titles = [str(manifest.get("space_name") or item.token)]
     item.output_dir = str(space_dir) if space_dir else None
     partial = int(counts.get("partial", 0))
@@ -666,7 +675,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(400, "lark-cli executable not found")
                 return
             runner = check_env.Runner(60)
-            envelope = check_env.initiate_login(path, "docs", runner)
+            envelope = check_env.initiate_login(path, check_env.DEFAULT_DOMAIN, runner)
             if envelope is None:
                 self._error(500, "unable to start the device-flow login")
                 return
@@ -695,7 +704,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(
                 {
                     "ok": ok,
-                    "message": (process.stderr or process.stdout).strip()[:2000],
+                    "message": "Login completed." if ok else "Login failed. Check the device code and retry.",
                 },
                 200 if ok else 400,
             )
@@ -746,7 +755,12 @@ class Handler(BaseHTTPRequestHandler):
         attachments = str(body.get("attachments") or "original").strip().lower()
         if attachments not in {"original", "preview", "skip"}:
             attachments = "original"
+        sheet_format = str(body.get("sheet_format") or "xlsx")
+        if sheet_format not in {"xlsx", "csv", "both"}:
+            raise ValueError("invalid sheet format")
         options = {
+            "sheet_format": sheet_format,
+            "no_sheet_images": bool(body.get("no_sheet_images")),
             "mode": mode,
             "recursive": bool(body.get("recursive")),
             "identity": identity,
@@ -804,7 +818,7 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 job.items.append(JobItem(url=url, kind=kind, token=token))
             if not job.items:
-                hint = "\n".join(job.log[-10:]) or "no valid /docx/ or /wiki/ URL found"
+                hint = "\n".join(job.log[-10:]) or "no valid /docx/, /wiki/ or /sheets/ URL found"
                 self._error(400, hint)
                 return
 
@@ -827,8 +841,10 @@ class Handler(BaseHTTPRequestHandler):
             if candidate is None and item.token and item.kind != "wiki-space":
                 candidate = root / item.token
             if candidate is not None and candidate.is_dir():
-                directories.append(candidate.resolve())
-        return directories or [root]
+                resolved = candidate.resolve()
+                if resolved != root and resolved.is_relative_to(root):
+                    directories.append(resolved)
+        return directories
 
     def _resolve_within_root(self, job: Job, relative: str) -> Path | None:
         root = self._job_output_root(job)
@@ -865,6 +881,8 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 try:
                     relative = path.relative_to(root).as_posix()
+                    if not path.resolve().is_relative_to(directory):
+                        continue
                 except ValueError:
                     continue
                 files.append(
@@ -899,7 +917,12 @@ class Handler(BaseHTTPRequestHandler):
             if resolved.suffix.lower() in text_suffixes
             else "application/octet-stream"
         )
-        self._send(200, data, content_type)
+        if resolved.suffix.lower() == ".xlsx":
+            from urllib.parse import quote
+            self._send(200, data, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(resolved.name)})
+        else:
+            self._send(200, data, content_type)
 
     def _handle_archive(self, job: Job) -> None:
         root = self._job_output_root(job)
@@ -916,7 +939,7 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     within = directory.name
                 for path in sorted(directory.rglob("*")):
-                    if path.is_file():
+                    if path.is_file() and path.resolve().is_relative_to(directory):
                         archive.write(
                             path,
                             arcname=posixpath.join(
@@ -1035,8 +1058,8 @@ PAGE = r"""<!doctype html>
         </div>
       </div>
       <div id="docsFields">
-        <label for="urls">每行一个飞书 /docx/ 或 /wiki/ 链接（也支持直接粘贴一个 URL 列表文本文件的路径）</label>
-        <textarea id="urls" placeholder="https://xxx.feishu.cn/docx/DocxTokenA&#10;https://xxx.feishu.cn/docx/DocxTokenB"></textarea>
+        <label for="urls">每行一个飞书 /docx/、/wiki/ 或 /sheets/ 链接（也支持直接粘贴一个 URL 列表文本文件的路径）</label>
+        <textarea id="urls" placeholder="https://xxx.feishu.cn/docx/DocxToken&#10;https://xxx.feishu.cn/sheets/SheetToken"></textarea>
         <div class="check">
           <input type="checkbox" id="recursive">
           <label for="recursive" style="margin:0">递归下载文档内引用的子文档（关闭时等价于批量脚本 batch_download.py 的行为）</label>
@@ -1046,7 +1069,7 @@ PAGE = r"""<!doctype html>
         <div class="row">
           <div>
             <label for="spaceId">知识库 space_id</label>
-            <input id="spaceId" placeholder="7000000000000000001">
+            <input id="spaceId" placeholder="SPACE_ID">
           </div>
           <div>
             <label for="spaceNodeToken">仅导出某棵子树（可选，wikcn… 节点 token）</label>
@@ -1078,6 +1101,20 @@ PAGE = r"""<!doctype html>
           <label for="flat" style="margin:0">--flat（不镜像层级）</label>
         </div>
         <p class="hint">知识库导出会生成 <code>_INDEX.md</code>、<code>_failures.md</code>、<code>_manifest.json/csv</code>，并按 wiki 目录层级镜像到 <code>&lt;输出目录&gt;/&lt;空间名&gt;/</code>。</p>
+      </div>
+      <div class="row">
+        <div>
+          <label for="sheetFormat">表格格式</label>
+          <select id="sheetFormat">
+            <option value="xlsx">Excel (.xlsx)</option>
+            <option value="csv">CSV</option>
+            <option value="both">Excel + CSV</option>
+          </select>
+        </div>
+        <div class="check">
+          <input type="checkbox" id="noSheetImages">
+          <label for="noSheetImages">跳过表格图片</label>
+        </div>
       </div>
       <div class="row">
         <div>
@@ -1268,6 +1305,8 @@ async function startJob() {
       max_docs: maxDocs,
     };
   }
+  payload.sheet_format = $('sheetFormat').value;
+  payload.no_sheet_images = $('noSheetImages').checked;
   $('btnStart').disabled = true;
   try {
     const job = await api('/api/jobs', {
@@ -1383,7 +1422,12 @@ async function renderFiles() {
       const li = document.createElement('li');
       const link = document.createElement('a');
       link.textContent = file.path;
-      link.onclick = () => previewFile(file.path);
+      if (!/\.(md|csv|txt|html)$/i.test(file.name)) {
+        link.href = '/api/jobs/' + currentJob + '/file?path=' + encodeURIComponent(file.path);
+        link.download = file.name;
+      } else {
+        link.onclick = () => previewFile(file.path);
+      }
       li.appendChild(link);
       const size = document.createElement('span');
       size.className = 'size';

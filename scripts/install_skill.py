@@ -41,8 +41,16 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
-COPY_ENTRIES = ("SKILL.md", "agents", "scripts", "references", "web", "LICENSE")
-IGNORED_NAMES = {"__pycache__", ".git", ".DS_Store"}
+COPY_ENTRIES = (
+    "SKILL.md", "VERSION", "LICENSE", "README.md", "CHANGELOG.md",
+    "agents/openai.yaml", "references/agent-install.md", "references/output-format.md",
+    "references/troubleshooting.md", "scripts/check_env.py", "scripts/install_skill.py",
+    "scripts/download_docx_tree.py", "scripts/download_wiki_space.py", "scripts/batch_download.py",
+    "scripts/sheet_to_xlsx.py", "scripts/verify_xlsx_vs_feishu.py",
+    "scripts/document_urls.example.txt", "web/lark_download_web.py",
+    "scripts/test_check_env.py", "scripts/test_download_docx_tree.py",
+    "scripts/test_download_wiki_space.py", "scripts/test_sheet_to_xlsx.py",
+)
 
 TARGETS: dict[str, tuple[str, str]] = {
     "agents": ("~/.agents/skills", "Codex (newer), DSH, OpenClaw, Hermes"),
@@ -155,7 +163,7 @@ def validate_skill(skill_dir: Path) -> tuple[list[str], list[str], dict[str, str
             )
     if "metadata" not in fields:
         warnings.append("frontmatter 'metadata' (for example short-description) is missing")
-    for required in ("scripts/download_docx_tree.py", "web/lark_download_web.py"):
+    for required in COPY_ENTRIES:
         if not (skill_dir / required).is_file():
             problems.append(f"bundled file missing: {required}")
     return problems, warnings, fields
@@ -185,24 +193,15 @@ def copy_skill(source: Path, destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     for entry in COPY_ENTRIES:
         origin = source / entry
-        if not origin.exists():
-            continue
         target = destination / entry
-        if origin.is_dir():
-            shutil.copytree(
-                origin,
-                target,
-                ignore=shutil.ignore_patterns(*IGNORED_NAMES),
-                dirs_exist_ok=True,
-            )
-        else:
-            shutil.copy2(origin, target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(origin, target)
 
 
 def same_source(destination: Path, source: Path) -> bool:
     try:
         if destination.is_symlink():
-            return Path(os.readlink(destination)).resolve() == source.resolve()
+            return destination.resolve() == source.resolve()
         if destination.exists():
             return destination.resolve() == source.resolve()
     except OSError:
@@ -340,13 +339,13 @@ def main(argv: list[str] | None = None) -> int:
 
     mode = "copy" if args.copy else "link"
     results: list[dict[str, Any]] = []
-    if not args.project_only:
+    if not problems and not args.project_only:
         for target in wanted:
             root = Path(TARGETS[target][0]).expanduser()
             results.append(
                 install_one(target, root, name, source, mode=mode, force=args.force, dry_run=args.dry_run)
             )
-    if args.project:
+    if not problems and args.project:
         root = Path(args.project).expanduser().resolve() / ".agents" / "skills"
         results.append(
             install_one("project", root, name, source, mode=mode, force=args.force, dry_run=args.dry_run)
